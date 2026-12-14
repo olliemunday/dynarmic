@@ -362,7 +362,9 @@ void A32AddressSpace::EmitPrelude() {
 
     prelude_info.end_of_prelude = code.offset();
 
-    mem.invalidate_all();
+    // Only the prelude has been written; every block emitted later invalidates its own range.
+    // (invalidate_all flushed the whole 128 MB cache on each new Jit: ~5 ms per guest thread.)
+    mem.invalidate(mem.ptr(), static_cast<size_t>(prelude_info.end_of_prelude));
     ProtectCodeMemory();
 }
 

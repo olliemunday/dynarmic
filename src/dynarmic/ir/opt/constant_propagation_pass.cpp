@@ -96,7 +96,9 @@ void FoldAdd(IR::Inst& inst, bool is_32_bit) {
         const IR::Inst* lhs_inst = lhs.GetInstRecursive();
         if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
             const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1();
-            if (combined == 0) {
+            // Only drop the add when its own carry-in is a known 0: an ADC's carry (e.g. "adds r5, r3, #0" then
+            // "adcs r5, r1" with r1 = 0) is still added below, as arg 2 is kept.
+            if (combined == 0 && carry.IsImmediate() && !carry.GetU1()) {
                 inst.ReplaceUsesWith(lhs_inst->GetArg(0));
                 return;
             }

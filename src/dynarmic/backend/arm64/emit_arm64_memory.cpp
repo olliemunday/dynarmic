@@ -251,7 +251,7 @@ void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oa
 // Address to read/write = [ret0 + ret1], ret0 is always Xscratch0 and ret1 is either Xaddr or Xscratch1
 // Trashes NZCV
 template<size_t bitsize>
-std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback) {
+std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store = false) {
     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
@@ -266,6 +266,14 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
     }
 
     code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
+
+    if (is_store && ctx.conf.page_table_pointer_mask_bits != 0) {
+        // Purplish soft-table memory: bit 0 of an entry = copy-on-write / no-write; stores take the slow path.
+        oaknut::Label wr_ok;   // TBZ reaches only +-32 KB; the fallback block can be farther
+        code.TBZ(Xscratch0, 0, wr_ok);
+        code.B(*fallback);
+        code.l(wr_ok);
+    }
 
     if (ctx.conf.page_table_pointer_mask_bits != 0) {
         const u64 mask = u64(~u64(0)) << ctx.conf.page_table_pointer_mask_bits;
@@ -402,6 +410,54 @@ CodePtr EmitMemoryStr(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg X
     return fastmem_location;
 }
 
+// Purplish (FpsrManager::LazyOn): the inline page-table paths keep FPSR live across the access and spill it only on
+// the slow path, around the host call; the lazy standard FPCR is switched back to the guest value there too. The
+// state is captured when the access is emitted: deferred code runs after the rest of the block.
+struct SlowPathFpState {
+    bool fpsr_live = false, fpcr_standard = false;
+    u32 guest_fpcr = 0, standard_fpcr = 0;
+    size_t fpsr_offset = 0;
+};
+
+static SlowPathFpState CaptureSlowPathFp(EmitContext& ctx) {
+    SlowPathFpState st;
+    if (!FpsrManager::LazyOn()) {
+        ctx.fpsr.Spill();
+        return st;
+    }
+    st.fpsr_live = ctx.fpsr.IsLoaded();
+    st.fpcr_standard = ctx.fpsr.StandardActive();
+    st.guest_fpcr = ctx.FPCR().Value();
+    st.standard_fpcr = ctx.FPCR(false).Value();
+    st.fpsr_offset = ctx.conf.state_fpsr_offset;
+    return st;
+}
+
+static void SlowPathFpBeforeCall(oaknut::CodeGenerator& code, const SlowPathFpState& st) {
+    if (st.fpsr_live) {
+        code.LDR(Wscratch0, Xstate, st.fpsr_offset);
+        code.MRS(Xscratch1, oaknut::SystemReg::FPSR);
+        code.ORR(Wscratch0, Wscratch0, Wscratch1);
+        code.STR(Wscratch0, Xstate, st.fpsr_offset);
+    }
+    if (st.fpcr_standard) {
+        code.MOV(Wscratch0, st.guest_fpcr);
+        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+    }
+}
+
+// After the call and after the result has left Xscratch0. A memory abort exit that follows returns through
+// ReturnFromRunCode, which restores the host FPCR; the cumulative flags are already in the state.
+static void SlowPathFpAfterCall(oaknut::CodeGenerator& code, const SlowPathFpState& st) {
+    if (st.fpcr_standard) {
+        code.MOV(Wscratch0, st.standard_fpcr);
+        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+    }
+    if (st.fpsr_live) {
+        code.MSR(oaknut::SystemReg::FPSR, XZR);
+    }
+}
+
 template<size_t bitsize>
 void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -414,7 +470,7 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
         }
     }();
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
-    ctx.fpsr.Spill();
+    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
@@ -423,8 +479,9 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
         code.l(*fallback);
+        SlowPathFpBeforeCall(code, fp);
         code.MOV(Xscratch0, Xaddr);
         EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
         if (ordered) {
@@ -435,6 +492,7 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
         } else {
             code.MOV(Rvalue.toX(), Xscratch0);
         }
+        SlowPathFpAfterCall(code, fp);
         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
         code.B(*end);
     });
@@ -454,17 +512,18 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
         }
     }();
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
-    ctx.fpsr.Spill();
+    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true);
     EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
         code.l(*fallback);
+        SlowPathFpBeforeCall(code, fp);
         if constexpr (bitsize == 128) {
             code.MOV(Xscratch0, Xaddr);
             code.MOV(Q0.B16(), Rvalue.B16());
@@ -479,6 +538,7 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
+        SlowPathFpAfterCall(code, fp);
         ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
         code.B(*end);
     });
@@ -533,6 +593,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
         }
     }();
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+    ctx.fpsr.LeaveStandard();  // Purplish: the fastmem fault path calls host code; keep upstream FPCR there
     ctx.fpsr.Spill();
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
@@ -583,6 +644,7 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
         }
     }();
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
+    ctx.fpsr.LeaveStandard();  // Purplish: the fastmem fault path calls host code; keep upstream FPCR there
     ctx.fpsr.Spill();
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);

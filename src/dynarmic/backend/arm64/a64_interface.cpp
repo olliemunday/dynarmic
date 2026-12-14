@@ -12,11 +12,18 @@
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/backend/arm64/a64_address_space.h"
+#include "dynarmic/backend/arm64/address_space.h"
 #include "dynarmic/backend/arm64/a64_core.h"
 #include "dynarmic/backend/arm64/a64_jitstate.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
+
+#include <cstdlib>
+static bool LookupFlushOnRange() {
+    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_LOOKUP_FLUSH"); return e && std::atoi(e) != 0; }();
+    return on;
+}
 
 namespace Dynarmic::A64 {
 
@@ -26,7 +33,51 @@ struct Jit::Impl final {
     Impl(Jit*, A64::UserConfig conf)
             : conf(conf)
             , current_address_space(conf)
-            , core(conf) {}
+            , core(conf) {
+        current_state.tpidr_el0 = conf.tpidr_el0;
+        current_state.tpidrro_el0 = conf.tpidrro_el0;
+        current_state.page_table = conf.page_table;
+    }
+
+    // For one Run()/Step(): this thread's own space, whichever space's dispatcher runs (A64AddressSpace::Route).
+    struct CurSpace {
+        explicit CurSpace(AddressSpace* s)
+                : old(AddressSpace::tls_private), old_halt(AddressSpace::tls_halt) {
+            AddressSpace::tls_private = s;
+            AddressSpace::tls_halt = nullptr;
+        }
+        ~CurSpace() {
+            AddressSpace::tls_private = old;
+            AddressSpace::tls_halt = old_halt;
+        }
+        AddressSpace* old;
+        volatile u32* old_halt;
+    };
+
+    ~Impl() {
+        delete current_state.lookup_cache;
+    }
+
+    void SetTaskSpace(Impl* owner) {
+        current_address_space.task64 = owner ? &owner->current_address_space : nullptr;
+        if (owner) {
+            owner->current_address_space.reclaimable = false;
+            owner->current_address_space.role64 = 2;
+        }
+        if (current_state.lookup_cache) {
+            current_state.lookup_cache->Flush();
+        }
+    }
+
+    void SetSharedCodeRange(Impl& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2, std::uint64_t hi2) {
+        current_address_space.sc_lo64b = lo2;
+        current_address_space.sc_hi64b = hi2;
+        owner.current_address_space.reclaimable = false;
+        owner.current_address_space.role64 = 1;
+        current_address_space.sc64 = &owner.current_address_space;
+        current_address_space.sc_lo64 = lo;
+        current_address_space.sc_hi64 = hi;
+    }
 
     HaltReason Run() {
         ASSERT(!is_executing);
@@ -37,6 +88,7 @@ struct Jit::Impl final {
             is_executing = false;
         };
 
+        CurSpace cur{&current_address_space};
         HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
 
         PerformRequestedCacheInvalidation(hr);
@@ -53,6 +105,7 @@ struct Jit::Impl final {
             is_executing = false;
         };
 
+        CurSpace cur{&current_address_space};
         HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
 
         PerformRequestedCacheInvalidation(hr);
@@ -73,7 +126,12 @@ struct Jit::Impl final {
     }
 
     void Reset() {
+        LookupCache* const lc = current_state.lookup_cache;  // owned here, survives the reset
         current_state = {};
+        current_state.lookup_cache = lc;
+        current_state.tpidr_el0 = conf.tpidr_el0;
+        current_state.tpidrro_el0 = conf.tpidrro_el0;
+        current_state.page_table = conf.page_table;
     }
 
     void HaltExecution(HaltReason hr) {
@@ -163,7 +221,14 @@ private:
 
             ClearHalt(HaltReason::CacheInvalidation);
 
+            if (!invalidate_entire_cache && LookupFlushOnRange() && current_state.lookup_cache) {
+                current_state.lookup_cache->Flush();   // IOSUSER_JIT_LOOKUP_FLUSH=1: the old flush on every invalidation (A/B)
+            }
             if (invalidate_entire_cache) {
+                // Range invalidations need no lookup-cache flush (drops bump lookup_gen); a full clear does.
+                if (current_state.lookup_cache) {
+                    current_state.lookup_cache->Flush();
+                }
                 current_address_space.ClearCache();
 
                 invalidate_entire_cache = false;
@@ -173,6 +238,9 @@ private:
 
             if (!invalid_cache_ranges.empty()) {
                 current_address_space.InvalidateCacheRanges(invalid_cache_ranges);
+                if (current_address_space.task64) {
+                    current_address_space.task64->InvalidateCacheRanges(invalid_cache_ranges);
+                }
 
                 invalid_cache_ranges.clear();
                 return;
@@ -198,6 +266,14 @@ Jit::Jit(UserConfig conf)
 }
 
 Jit::~Jit() = default;
+
+void Jit::SetTaskSpace(Jit* owner) {
+    impl->SetTaskSpace(owner ? owner->impl.get() : nullptr);
+}
+
+void Jit::SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2, std::uint64_t hi2) {
+    impl->SetSharedCodeRange(*owner.impl, lo, hi, lo2, hi2);
+}
 
 HaltReason Jit::Run() {
     return impl->Run();

@@ -4,10 +4,20 @@
  */
 
 #include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <time.h>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <vector>
 
 #include <mcl/bit_cast.hpp>
 
 #include "dynarmic/backend/arm64/a64_address_space.h"
+#include "dynarmic/backend/arm64/pcache.h"
 #include "dynarmic/backend/arm64/a64_jitstate.h"
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/devirtualize.h"
@@ -16,24 +26,191 @@
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/llvm_disassemble.h"
+#include "dynarmic/ir/basic_block.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/interface/halt_reason.h"
 
 namespace Dynarmic::Backend::Arm64 {
 
+namespace {
+// Source of lookup cache generations (LookupCache): unique across spaces, never 0.
+std::atomic<u64> g_lookup_gen_source{0};
+}  // namespace
+
 AddressSpace::AddressSpace(size_t code_cache_size)
         : code_cache_size(code_cache_size)
+        , lookup_gen(++g_lookup_gen_source)
         , mem(code_cache_size)
-        , code(mem.ptr(), mem.ptr())
+        , code(mem.wptr(), mem.ptr())
+        , cur_chunk_size(code_cache_size)
         , fastmem_manager(exception_handler) {
     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
 
-    exception_handler.Register(mem, code_cache_size);
-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
-        return FastmemCallback(host_pc);
-    });
+    cur_ref = ChunkRef{mcl::bit_cast<u64>(mem.ptr()), mem.wptr(), code_cache_size, &prelude_info, mcl::bit_cast<u64>(mem.ptr()), mcl::bit_cast<u64>(mem.ptr()) + code_cache_size};
+    chunk_index.emplace(cur_ref.rx, cur_ref);
+
+    // Robin hood probing copes with high load; with the mixing hash this halves bucket arrays.
+    block_entries.max_load_factor(0.85f);
+    block_references.max_load_factor(0.85f);
+
+    // Purplish: IOSUSER_JIT_NO_EH=1 (macOS tests of the flip code-write mode, native/cpu/dual_map.cpp): no Mach
+    // exception handler, so the host's SIGBUS handler sees faults in JIT code (iOS builds have none anyway).
+    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
+        exception_handler.Register(mem, code_cache_size);
+        exception_handler.SetFastmemCallback([this](u64 host_pc) {
+            return FastmemCallback(host_pc);
+        });
+    }
+    reserved_bytes = code_cache_size;
 }
 
 AddressSpace::~AddressSpace() = default;
+
+namespace {
+bool JitStatsOn() {
+    static const bool on = std::getenv("IOSUSER_JIT_STATS") != nullptr;
+    return on;
+}
+// Block links not made because the target is out of B range (they go through the dispatcher instead).
+std::atomic<u64> g_far_links{0};
+std::atomic<size_t> g_max_block_bytes{0};
+std::atomic<size_t> g_max_fill_pct{0};
+std::atomic<u64> g_tail_waste{0};
+void CountFarLink(const char* what) {
+    const u64 n = ++g_far_links;
+    if (JitStatsOn() && (n & (n - 1)) == 0) {
+        std::fprintf(stderr, "[jit] far links (unlinked, via dispatcher): %llu (%s)\n", (unsigned long long)n, what);
+    }
+}
+}  // namespace
+}  // namespace Dynarmic::Backend::Arm64
+
+extern "C" unsigned long long dynarmic_jit_far_links() {
+    return Dynarmic::Backend::Arm64::g_far_links.load();
+}
+
+extern "C" unsigned long long dynarmic_jit_tail_waste() {
+    return Dynarmic::Backend::Arm64::g_tail_waste.load();
+}
+
+namespace Dynarmic::Backend::Arm64 {
+namespace {
+// Every live space, for pool-pressure reclaim and stats. Lock order: a space's space_mutex may be held
+// when taking g_spaces_mu; other spaces' mutexes are then only try-locked.
+std::mutex g_spaces_mu;
+std::vector<AddressSpace*> g_spaces;
+std::atomic<u64> g_reclaims{0}, g_reclaimed_bytes{0}, g_alloc_failures{0}, g_small_chunks{0}, g_bails{0};
+}  // namespace
+}  // namespace Dynarmic::Backend::Arm64
+
+// Live pool use by kind (IOSUSER_JIT_STATS): shared-cache space bytes, per-task spaces' bytes and their
+// count, and the unused tails of retired chunks (both kinds; included in the first two).
+extern "C" void dynarmic_jit_space_stats(size_t* sc_bytes, size_t* task_bytes, size_t* task_spaces, size_t* tails) {
+    using namespace Dynarmic::Backend::Arm64;
+    std::lock_guard<std::mutex> g(g_spaces_mu);
+    *sc_bytes = *task_bytes = *task_spaces = *tails = 0;
+    for (AddressSpace* a : g_spaces) {
+        if (a->reclaimable) {
+            *task_bytes += a->reserved_bytes.load();
+            ++*task_spaces;
+        } else {
+            *sc_bytes += a->reserved_bytes.load();
+        }
+        *tails += a->tail_bytes.load();
+    }
+}
+
+// A64 spaces by role: shared-cache, per-task (and count), per-thread (and count).
+extern "C" void dynarmic_jit_space_stats64(size_t* sc, size_t* task, size_t* ntask, size_t* thr, size_t* nthr) {
+    using namespace Dynarmic::Backend::Arm64;
+    std::lock_guard<std::mutex> g(g_spaces_mu);
+    *sc = *task = *ntask = *thr = *nthr = 0;
+    for (AddressSpace* a : g_spaces) {
+        const size_t b = a->reserved_bytes.load();
+        if (a->role64 == 1) *sc += b;
+        else if (a->role64 == 2) { *task += b; ++*ntask; }
+        else if (!a->reclaimable) { *thr += b; ++*nthr; }
+    }
+}
+
+// Pool-pressure events: reclaims (spaces emptied), bytes they freed, chunk allocations that failed,
+// chunks opened smaller than asked, and Run() exits for CodeMemoryLow.
+extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsigned long long* reclaimed_bytes,
+                                            unsigned long long* alloc_failures, unsigned long long* small_chunks,
+                                            unsigned long long* bails) {
+    using namespace Dynarmic::Backend::Arm64;
+    *reclaims = g_reclaims.load();
+    *reclaimed_bytes = g_reclaimed_bytes.load();
+    *alloc_failures = g_alloc_failures.load();
+    *small_chunks = g_small_chunks.load();
+    *bails = g_bails.load();
+}
+
+// Purplish perf hook (native/host/perf.cpp sets it when IOSUSER_PERF=1; null = off, one load and branch per
+// compile / invalidation, nothing on block-cache hits). Called on the thread doing the work, except kind 4.
+//   0 block compiled: ns = GenerateIR + Emit wall (0 for one nested in another's Link), a = W, b = ns waited for space_mutex
+//   1 block found after waiting for space_mutex (dispatcher lookup): ns = wait, a = W
+//   2 InvalidateBasicBlocks: ns, a = blocks dropped     3 ClearCache: ns
+//   4 fastmem fault patched to the slow path (FastmemCallback; may run in an exception handler: count only)
+//   5 waited for space_mutex to invalidate / clear: ns = wait, a = W
+//   6 dispatcher lookups (Resolve), batched per thread: a = lookups, b = of those, lookup cache hits
+//     (sent every 1024 lookups and at Run() exit once 64 are pending; counted only while the hook is set)
+// W = bit 0 shared-cache space, bits 1-2 what the holder was doing when the wait began (perf_holder:
+// 0 lookup, 1 compile, 2 invalidate/clear, 3 reclaim). perf_holder is only written while the hook is set.
+void (*dynarmic_perf_hook)(int kind, unsigned long long ns, unsigned long long a, unsigned long long b) = nullptr;
+void (*dynarmic_pcache_record)(int role, const DynarmicPcacheBlock* b) = nullptr;
+const DynarmicPcacheBlock* (*dynarmic_pcache_find)(int role, uint64_t desc, dynarmic_pcache_hash_fn hash, void* ctx) = nullptr;
+namespace {
+unsigned long long PerfNow() {
+    return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+thread_local int perf_depth = 0;  // GetOrEmit nesting (IOSUSER_JIT_XLINK: Link emits into the shared-cache space)
+}  // namespace
+
+// Empty idle per-task spaces until about `want` bytes are back in the pool (host-side retry loops).
+extern "C" size_t dynarmic_jit_reclaim(size_t want) {
+    return Dynarmic::Backend::Arm64::AddressSpace::ReclaimIdleSpaces(want, nullptr);
+}
+
+namespace Dynarmic::Backend::Arm64 {
+namespace {
+constexpr s64 kBranchReach = 120ll << 20;  // B/BL reach is +-128 MB; keep a margin
+s64 Distance(const void* from, const void* to) {
+    return static_cast<s64>(mcl::bit_cast<u64>(to)) - static_cast<s64>(mcl::bit_cast<u64>(from));
+}
+}  // namespace
+
+void AddressSpace::EmitChunkHelpers(PreludeInfo&) {
+    ASSERT_FALSE("EmitChunkHelpers not implemented for this frontend");
+}
+
+size_t AddressSpace::UsedBytes() const {
+    size_t n = static_cast<size_t>(code.offset());
+    if (!extra_chunks.empty()) {
+        n += code_cache_size;  // chunk 0
+        for (size_t i = 0; i + 1 < extra_chunks.size(); i++) {
+            n += extra_chunks[i]->size;
+        }
+    }
+    return n;
+}
+
+const AddressSpace::ChunkRef& AddressSpace::FindChunk(CodePtr xp) const {
+    const u64 p = mcl::bit_cast<u64>(xp);
+    if (p >= cur_ref.rx && p < cur_ref.rx + cur_ref.size) {
+        return cur_ref;
+    }
+    auto it = chunk_index.upper_bound(p);
+    if (it != chunk_index.begin()) {
+        --it;
+        if (p < it->second.rx + it->second.size) {
+            return it->second;
+        }
+    }
+    std::fprintf(stderr, "[jit] addr %p outside: mem %p +%zx, %zu extra chunks, cache %zx, this=%p\n", (void*)xp, (void*)mem.ptr(), code_cache_size, extra_chunks.size(), code_cache_size, (void*)this);
+    for (auto& ch : extra_chunks) std::fprintf(stderr, "   chunk %p +%zx\n", (void*)ch->mem.ptr(), ch->size);
+    ASSERT_FALSE("code address outside the code cache");
+}
 
 CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
     if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
@@ -42,35 +219,267 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
     return nullptr;
 }
 
-std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
-        // upper_bound locates the first value greater than host_pc, so we need to decrement
-        --iter;
-        return iter->second;
-    }
-    return std::nullopt;
+void AddressSpace::ReserveBlockTables(size_t blocks) {
+    std::lock_guard<std::recursive_mutex> space_lock(space_mutex);
+    std::unique_lock<std::shared_mutex> table_lock(table_mu);
+    block_entries.reserve(blocks);
+    block_references.reserve(blocks);
 }
 
-CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
-        // upper_bound locates the first value greater than host_pc, so we need to decrement
-        --iter;
-        return iter->first;
+thread_local AddressSpace* AddressSpace::tls_private = nullptr;
+
+thread_local volatile u32* AddressSpace::tls_halt = nullptr;
+
+namespace {
+struct LookupCounts {
+    u32 n, hits;
+};
+thread_local LookupCounts tls_lookups{0, 0};
+}  // namespace
+
+const std::atomic<u64> LookupCache::kNever{~0ull};
+
+void LookupCache::Flush() {
+    for (Entry& x : e) {
+        x = Entry{0, nullptr, 0, &kNever};
     }
-    return nullptr;
 }
 
-CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset) {
+    using namespace oaknut;
+    using namespace oaknut::util;
+    Label miss;
+    code.LDR(X2, Xstate, cache_offset);
+    code.CBZ(X2, miss);  // no cache yet (first miss creates it)
+    code.MOV(X3, LookupCache::kHashMul);
+    code.MUL(X3, X0, X3);
+    code.LSR(X3, X3, 64 - LookupCache::kBits);
+    code.ADD(X2, X2, X3, LSL, 5);
+    code.LDP(X3, Xscratch0, X2);  // desc, ptr
+    code.CMP(X3, X0);
+    code.B(NE, miss);
+    code.LDP(X3, X1, X2, 16);  // gen, genp
+    code.LDAR(X1, X1);
+    code.CMP(X1, X3);
+    code.B(NE, miss);
+    code.BR(Xscratch0);
+    code.l(miss);
+}
+
+bool AddressSpace::LookupCacheOn() {
+    // Read on first use (a guest thread: after the iPhone app has applied purplish.env).
+    static const bool on = [] {
+        const char* e = std::getenv("PURPLISH_JIT_LOOKUP_CACHE");
+        if (!e) e = std::getenv("IOSUSER_JIT_LOOKUP_CACHE");
+        return !e || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+void AddressSpace::FlushLookupCounts(u32 min) {
+    LookupCounts& c = tls_lookups;
+    if (c.n < min || !c.n) {
+        return;
+    }
+    if (auto* const hook = dynarmic_perf_hook) {
+        hook(6, 0, c.n, c.hits);
+    }
+    c = {0, 0};
+}
+
+void AddressSpace::BumpLookupGen() {
+    lookup_gen.store(++g_lookup_gen_source, std::memory_order_seq_cst);
+}
+
+// Lookup cache hit path: no lock. Safety: an entry is used only if its tag equals the target space's
+// current lookup_gen (acquire load). Every path that drops blocks or may reuse code memory bumps the
+// generation under space_mutex before it changes anything, and the tag stored with an entry was read
+// under space_mutex together with the pointer (GetOrEmit), so a pointer is never tagged with a generation
+// newer than its validity. Race: a thread can load the old generation, then another thread bumps and
+// drops / reuses, then the first thread jumps. That is the same window the locked path always had (it
+// releases space_mutex before the dispatcher's BR X0), so this is no worse: dropped blocks keep their code
+// until the space is cleared or reclaimed; reclaim needs no active thread in the space (Dekker in
+// TryReclaim / EnterActive, seq_cst bump before reclaiming = false); ClearCache resetting code memory is
+// requested per Jit (PerformRequestedCacheInvalidation, which also flushes the cache). Guest-visible
+// invalidations reach a Jit through its halt word and its own InvalidateCacheRanges, which takes
+// space_mutex, so its later generation loads see every earlier bump.
+CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** cache) {
+    AddressSpace* priv = tls_private ? tls_private : this;
+    const u32 pc = static_cast<u32>(descriptor.Value());
+    AddressSpace* target = (priv->sc_space && priv->InSharedRange(pc)) ? priv->sc_space : priv;
+    const bool counting = dynarmic_perf_hook != nullptr;
+    LookupCache::Entry* slot = nullptr;
+    const u64 key = descriptor.Value();
+    if (cache && LookupCacheOn()) {
+        LookupCache* c = *cache;
+        if (!c) {
+            c = *cache = new LookupCache{};  // first miss of this Jit
+        }
+        slot = &c->e[LookupCache::Index(key)];
+        if (slot->desc == key && slot->gen == target->lookup_gen.load(std::memory_order_acquire)) {
+            if (counting) {
+                LookupCounts& lc = tls_lookups;
+                lc.hits++;
+                if (++lc.n >= 1024) FlushLookupCounts(1024);
+            }
+            return slot->ptr;
+        }
+    }
+    if (counting) {
+        if (++tls_lookups.n >= 1024) FlushLookupCounts(1024);
+    }
+    u64 gen = 0;
+    if (CodePtr p = target->GetOrEmit(descriptor, &gen)) {
+        if (slot) {
+            // Counting: keep the inline probe missing so every lookup reaches here and hits are counted.
+            *slot = LookupCache::Entry{key, p, gen, counting ? &LookupCache::kNever : &target->lookup_gen};
+        }
+        return p;
+    }
+    // Code pool exhausted: leave Run() with CodeMemoryLow (the dispatcher sees the halt word and returns
+    // from run_code); the guest PC is untouched, so the next Run() retries this block.
+    ++g_bails;
+    if (tls_halt) {
+        __atomic_or_fetch(tls_halt, static_cast<u32>(HaltReason::CodeMemoryLow), __ATOMIC_SEQ_CST);
+    } else {
+        std::fprintf(stderr, "[jit] code pool exhausted outside Run()\n");
+        std::abort();
+    }
+    return mcl::bit_cast<CodePtr>(priv->prelude_info.return_to_dispatcher);
+}
+
+unsigned long long AddressSpace::PerfLock(std::unique_lock<std::recursive_mutex>& lk, unsigned long long& wait_ns, u8 doing) {
+    unsigned long long cause = 0;
+    wait_ns = 0;
+    if (!lk.try_lock()) {
+        cause = perf_holder.load(std::memory_order_relaxed);
+        const auto w0 = PerfNow();
+        lk.lock();
+        wait_ns = PerfNow() - w0;
+    }
+    perf_holder.store(doing, std::memory_order_relaxed);
+    return (reclaimable ? 0ull : 1ull) | (cause << 1);
+}
+
+CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out) {
+    // Hit path without space_mutex. The generation is read before the lookup: every change that drops an
+    // entry also bumps lookup_gen after it (under table_mu), so a pointer seen just before its erase is tagged
+    // with a generation that is already stale; entries are inserted only after their code is flushed.
+    {
+        const u64 gen = lookup_gen.load(std::memory_order_acquire);
+        const u64 key = descriptor.Value();
+        L2Entry& e = l2[L2Index(key)];
+        // Seqlock read: data loads are relaxed, bracketed by seq (acquire) and an acquire fence + re-read.
+        if (const u64 s1 = e.seq.load(std::memory_order_acquire); !(s1 & 1)) {
+            const u64 d = e.desc.load(std::memory_order_relaxed);
+            const CodePtr p = e.ptr.load(std::memory_order_relaxed);
+            const u64 g = e.gen.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) == s1 && d == key && g == gen) {
+                if (gen_out) {
+                    *gen_out = gen;
+                }
+                return p;
+            }
+        }
+        std::shared_lock<std::shared_mutex> table_lock(table_mu);
+        if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
+            const CodePtr p = iter->second;
+            table_lock.unlock();
+            // Fill (skip if another thread is filling this entry). gen was read before the lookup, so the
+            // pointer is never tagged with a generation newer than its validity (see Resolve).
+            u64 s = e.seq.load(std::memory_order_relaxed);
+            if (!(s & 1) && e.seq.compare_exchange_strong(s, s + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                std::atomic_thread_fence(std::memory_order_release);
+                e.desc.store(key, std::memory_order_relaxed);
+                e.ptr.store(p, std::memory_order_relaxed);
+                e.gen.store(gen, std::memory_order_relaxed);
+                e.seq.store(s + 2, std::memory_order_release);
+            }
+            if (gen_out) {
+                *gen_out = gen;
+            }
+            return p;
+        }
+    }
+    auto* const hook = dynarmic_perf_hook;
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
+    unsigned long long wait_ns = 0, wait_a = 0;
+    if (hook) {
+        wait_a = PerfLock(space_lock, wait_ns, 0);
+    } else {
+        space_lock.lock();
+    }
     if (CodePtr block_entry = Get(descriptor)) {
+        if (gen_out) {
+            *gen_out = lookup_gen.load(std::memory_order_relaxed);  // under space_mutex
+        }
+        if (wait_ns) {
+            hook(1, wait_ns, wait_a, 0);
+        }
         return block_entry;
     }
+    // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
+    // RX before it returns to JIT code.
+    const oaknut::JitWriteScope write_scope;
 
+    if (dynarmic_pcache_find && PcacheRole()) {
+        if (CodePtr p = InstallCached(descriptor)) {
+            if (gen_out) {
+                *gen_out = lookup_gen.load(std::memory_order_relaxed);
+            }
+            return p;
+        }
+    }
+
+    if (!hook) {
+        IR::Block ir_block = GenerateIR(descriptor);
+        const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+        if (gen_out) {
+            *gen_out = lookup_gen.load(std::memory_order_relaxed);  // after any ClearCache inside Emit
+        }
+        return block_info.entry_point;  // nullptr: no code memory
+    }
+    const auto t0 = PerfNow();
+    perf_holder.store(1, std::memory_order_relaxed);
+    ++perf_depth;
     IR::Block ir_block = GenerateIR(descriptor);
     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
-    return block_info.entry_point;
+    --perf_depth;
+    if (gen_out) {
+        *gen_out = lookup_gen.load(std::memory_order_relaxed);
+    }
+    hook(0, perf_depth ? 0 : PerfNow() - t0, wait_a, wait_ns);
+    return block_info.entry_point;  // nullptr: no code memory
 }
 
 void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
+    auto* const hook = dynarmic_perf_hook;
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
+    if (hook) {
+        unsigned long long wait_ns;
+        const auto a = PerfLock(space_lock, wait_ns, 2);
+        if (wait_ns) {
+            hook(5, wait_ns, a, 0);
+        }
+    } else {
+        space_lock.lock();
+    }
+    const auto t0 = hook ? PerfNow() : 0;
+    size_t dropped = 0;
+    struct Report {
+        decltype(hook) h;
+        unsigned long long t0;
+        size_t& n;
+        ~Report() {
+            if (h) h(2, PerfNow() - t0, n, 0);
+        }
+    } report{hook, t0, dropped};
+    if (descriptors.empty()) {
+        return;  // nothing in the range (still reported as one invalidation)
+    }
+    // MAP_JIT mode: also called from callbacks (fastmem, guest stores to code), which return straight to JIT code.
+    const oaknut::JitWriteScope write_scope;
     UnprotectCodeMemory();
 
     for (const auto& descriptor : descriptors) {
@@ -78,23 +487,68 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         if (iter == block_entries.end()) {
             continue;
         }
+        if (!dropped) {
+            BumpLookupGen();  // before the first block goes (lookup caches miss from here on)
+        }
 
         // Unlink before removal because InvalidateBasicBlocks can be called within a fastmem callback,
         // and the currently executing block may have references to itself which need to be unlinked.
         RelinkForDescriptor(descriptor, nullptr);
 
-        block_entries.erase(iter);
+        {
+            std::unique_lock<std::shared_mutex> table_lock(table_mu);
+            block_entries.erase(iter);
+        }
+        dropped++;
+    }
+    if (dropped) {
+        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        BumpLookupGen();  // after the erases too (GetOrEmit hit path)
     }
 
     ProtectCodeMemory();
 }
 
 void AddressSpace::ClearCache() {
-    block_entries.clear();
-    reverse_block_entries.clear();
-    block_infos.clear();
+    auto* const hook = dynarmic_perf_hook;
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
+    if (hook) {
+        unsigned long long wait_ns;
+        const auto a = PerfLock(space_lock, wait_ns, 2);
+        if (wait_ns) {
+            hook(5, wait_ns, a, 0);
+        }
+    } else {
+        space_lock.lock();
+    }
+    struct Report {
+        decltype(hook) h;
+        unsigned long long t0;
+        ~Report() {
+            if (h) h(3, PerfNow() - t0, 0, 0);
+        }
+    } report{hook, hook ? PerfNow() : 0};
+    BumpLookupGen();  // code memory may be reused below
+    {
+        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        block_entries.clear();
+        BumpLookupGen();
+    }
     block_references.clear();
-    code.set_offset(prelude_info.end_of_prelude);
+    link_sites.clear();
+    fastmem_patches.clear();
+    if (!extra_chunks.empty() && shared_space_users <= 1) {
+        extra_chunks.clear();
+        chunk_index.clear();
+        code.~CodeGenerator();
+        new (&code) oaknut::CodeGenerator(mem.wptr(), mem.ptr());
+        cur_chunk_size = code_cache_size;
+        cur_ref = ChunkRef{mcl::bit_cast<u64>(mem.ptr()), mem.wptr(), code_cache_size, &prelude_info, mcl::bit_cast<u64>(mem.ptr()), mcl::bit_cast<u64>(mem.ptr()) + static_cast<u64>(prelude_info.end_of_prelude)};
+        chunk_index.emplace(cur_ref.rx, cur_ref);
+    }
+    if (extra_chunks.empty()) {
+        code.set_offset(prelude_info.end_of_prelude);
+    }
 }
 
 void AddressSpace::DumpDisassembly() const {
@@ -104,40 +558,395 @@ void AddressSpace::DumpDisassembly() const {
 }
 
 size_t AddressSpace::GetRemainingSize() {
-    return code_cache_size - static_cast<size_t>(code.offset());
+    return cur_chunk_size - static_cast<size_t>(code.offset());
+}
+
+bool AddressSpace::AddChunk(size_t min_size) {
+    const oaknut::JitWriteScope write_scope;  // MAP_JIT mode: helpers are emitted into the new chunk
+    // Prefer a slice right after the current chunk (keeps a space's code within B range, so links stay direct).
+    const void* hint = reinterpret_cast<const void*>(cur_ref.rx + cur_ref.size);
+    const auto round64k = [](size_t x) { return (x + 0xffff) & ~size_t(0xffff); };
+    size_t n = code_cache_size;
+    if (reclaimable) {
+        // Purplish: a growing task space takes bigger chunks (a quarter of what it holds, up to 512 KB): fewer
+        // pool slices, a shorter free-list scan, fewer helper copies. Unused tails go back with the space.
+        n = std::max(n, std::min(round64k(reserved_bytes.load() / 4), size_t(512) << 10));
+    }
+    if (min_size > n) {
+        n = round64k(min_size);  // oversized block: a one-off larger chunk
+    }
+    // Pool exhausted (oaknut throws bad_alloc before touching `code`): empty idle per-task spaces and
+    // retry; then smaller chunks (a 4 MB shared-cache chunk may find no 4 MB hole), down to what this
+    // block needs.
+    const size_t floor = std::max(round64k(min_size), size_t(64) << 10);
+    std::unique_ptr<Chunk> chunk;
+    bool reclaimed = false;
+    while (!chunk) {
+        try {
+            chunk = std::make_unique<Chunk>(n, hint);
+        } catch (const std::bad_alloc&) {
+            ++g_alloc_failures;
+            if (!reclaimed) {
+                reclaimed = true;
+                ReclaimIdleSpaces(std::max(n, size_t(16) << 20), this);
+                continue;
+            }
+            if (n > floor) {
+                n = std::max(floor, round64k(n / 2));
+                ++g_small_chunks;
+                continue;
+            }
+            // Purplish: the terminal failure (1st, 2nd, 4th, ...), with what was really asked last.
+            static std::atomic<u64> terminal{0};
+            const u64 k = ++terminal;
+            if ((k & (k - 1)) == 0) {
+                std::fprintf(stderr, "[jit] no code memory: %s space wanted %zu KB (block needs %zu KB) after reclaim and halving; failure %llu\n",
+                             reclaimable ? "task" : "shared", n >> 10, min_size >> 10, (unsigned long long)k);
+            }
+            return false;
+        }
+    }
+    tail_bytes += GetRemainingSize();
+    reserved_bytes += n;
+    if (!std::getenv("IOSUSER_JIT_NO_EH")) {
+        chunk->eh.Register(chunk->mem, n);
+        chunk->eh.SetFastmemCallback([this](u64 host_pc) {
+            return FastmemCallback(host_pc);
+        });
+    }
+    code.~CodeGenerator();
+    new (&code) oaknut::CodeGenerator(chunk->mem.wptr(), chunk->mem.ptr());
+    cur_chunk_size = n;
+    const u64 b = mcl::bit_cast<u64>(chunk->mem.ptr());
+    // Reuse helpers already within B/BL range of the whole new chunk (usual with nearest-slice placement).
+    const auto reaches = [&](const ChunkRef& r) {
+        return std::max(b + n, r.helpers_hi) - std::min(b, r.helpers_lo) < static_cast<u64>(kBranchReach);
+    };
+    const PreludeInfo* helpers;
+    u64 helpers_lo, helpers_hi;
+    const ChunkRef& chunk0 = chunk_index.at(mcl::bit_cast<u64>(mem.ptr()));
+    if (reaches(cur_ref)) {
+        helpers = cur_ref.helpers, helpers_lo = cur_ref.helpers_lo, helpers_hi = cur_ref.helpers_hi;
+    } else if (reaches(chunk0)) {
+        helpers = chunk0.helpers, helpers_lo = chunk0.helpers_lo, helpers_hi = chunk0.helpers_hi;
+    } else {
+        EmitChunkHelpers(chunk->helpers);
+        chunk->helpers.end_of_prelude = code.offset();
+        chunk->mem.invalidate(chunk->mem.ptr(), static_cast<size_t>(code.offset()));
+        helpers = &chunk->helpers, helpers_lo = b, helpers_hi = b + static_cast<u64>(code.offset());
+        static std::atomic<u64> copies{0};
+        const u64 c = ++copies;
+        if (JitStatsOn() && (c & (c - 1)) == 0) {
+            std::fprintf(stderr, "[jit] helper copies: %llu (%zu bytes each; chunk 0 prelude %zu bytes)\n", (unsigned long long)c, (size_t)code.offset(), (size_t)prelude_info.end_of_prelude);
+        }
+    }
+    cur_ref = ChunkRef{b, chunk->mem.wptr(), n, helpers, helpers_lo, helpers_hi};
+    chunk_index.emplace(cur_ref.rx, cur_ref);
+    extra_chunks.push_back(std::move(chunk));
+    return true;
+}
+
+void AddressSpace::RegisterSpace() {
+    std::lock_guard<std::mutex> g(g_spaces_mu);
+    g_spaces.push_back(this);
+}
+
+void AddressSpace::UnregisterSpace() {
+    std::lock_guard<std::mutex> g(g_spaces_mu);
+    g_spaces.erase(std::remove(g_spaces.begin(), g_spaces.end(), this), g_spaces.end());
+}
+
+void AddressSpace::EnterActive() {
+#ifdef __APPLE__
+    last_active.store((long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX), std::memory_order_relaxed);   // commpage read, no syscall
+#else
+    last_active.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+#endif
+    for (;;) {
+        active_threads.fetch_add(1, std::memory_order_seq_cst);
+        if (!reclaiming.load(std::memory_order_seq_cst)) {
+            return;
+        }
+        // A reclaim is emptying this space (it holds space_mutex throughout): wait for it, then retry.
+        active_threads.fetch_sub(1, std::memory_order_seq_cst);
+        std::lock_guard<std::recursive_mutex> g(space_mutex);
+    }
+}
+
+bool AddressSpace::TryReclaim() {
+    if (!reclaimable) {
+        return false;
+    }
+    std::unique_lock<std::recursive_mutex> lk(space_mutex, std::try_to_lock);
+    if (!lk.owns_lock() || extra_chunks.empty()) {
+        return false;
+    }
+    if (dynarmic_perf_hook) {
+        perf_holder.store(3, std::memory_order_relaxed);
+    }
+    // Dekker with EnterActive (both seq_cst): either this sees the thread's increment, or the thread
+    // sees `reclaiming` and waits on space_mutex.
+    reclaiming.store(true, std::memory_order_seq_cst);
+    if (active_threads.load(std::memory_order_seq_cst) != 0) {
+        reclaiming.store(false, std::memory_order_seq_cst);
+        return false;
+    }
+    // Lookup caches of parked / idle Jits may hold pointers into the chunks freed below: they miss from here
+    // on (seq_cst, before reclaiming = false, so a thread that gets back in via EnterActive sees it).
+    BumpLookupGen();
+    {
+        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        block_entries.clear();
+        BumpLookupGen();
+    }
+    block_references.clear();
+    link_sites.clear();
+    fastmem_patches.clear();
+    extra_chunks.clear();  // back to the pool
+    chunk_index.clear();
+    code.~CodeGenerator();
+    new (&code) oaknut::CodeGenerator(mem.wptr(), mem.ptr());
+    code.set_offset(prelude_info.end_of_prelude);
+    cur_chunk_size = code_cache_size;
+    cur_ref = ChunkRef{mcl::bit_cast<u64>(mem.ptr()), mem.wptr(), code_cache_size, &prelude_info, mcl::bit_cast<u64>(mem.ptr()), mcl::bit_cast<u64>(mem.ptr()) + static_cast<u64>(prelude_info.end_of_prelude)};
+    chunk_index.emplace(cur_ref.rx, cur_ref);
+    OnReclaim();
+    reserved_bytes = code_cache_size;
+    tail_bytes = 0;
+    reclaim_gen.fetch_add(1, std::memory_order_seq_cst);
+    reclaiming.store(false, std::memory_order_seq_cst);
+    return true;
+}
+
+size_t AddressSpace::ReclaimIdleSpaces(size_t want, const AddressSpace* except) {
+    std::lock_guard<std::mutex> g(g_spaces_mu);
+    struct Cand { size_t r; long long t; AddressSpace* a; };
+    std::vector<Cand> cand;
+    for (AddressSpace* a : g_spaces) {
+        const size_t r = a->reserved_bytes.load();
+        if (a != except && a->reclaimable && r > a->code_cache_size && a->active_threads.load() == 0) {
+            cand.push_back({r, a->last_active.load(std::memory_order_relaxed), a});
+        }
+    }
+    // Idle longest first (its code is the least likely to be needed soon), then biggest.
+    std::sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.t != y.t ? x.t < y.t : x.r > y.r; });
+    size_t freed = 0;
+    size_t n = 0;
+    for (auto& [r, t, a] : cand) {
+        (void)t;
+        if (freed >= want) {
+            break;
+        }
+        if (a->TryReclaim()) {
+            freed += r - a->code_cache_size;
+            n++;
+        }
+    }
+    g_reclaims += n;
+    g_reclaimed_bytes += freed;
+    if (JitStatsOn() && n) {
+        std::fprintf(stderr, "[jit] pool pressure: emptied %zu idle task spaces, %zu KB freed (asked %zu KB; %zu candidates)\n", n, freed >> 10, want >> 10, cand.size());
+    }
+    return freed;
+}
+
+oaknut::CodeGenerator AddressSpace::MakeCodeGeneratorAt(CodePtr xp) {
+    const ChunkRef& ch = FindChunk(xp);
+    oaknut::CodeGenerator c{ch.rw, reinterpret_cast<u32*>(ch.rx)};
+    c.set_xptr(reinterpret_cast<u32*>(xp));
+    return c;
 }
 
 EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
-    if (GetRemainingSize() < 1024 * 1024) {
+    // Room needed: a generous bound for this block (EmitArm64 does not bounds-check; inside a pool
+    // an overrun would hit the next slice, so the post-emit check below is fatal). Observed on an
+    // iOS 6 boot: ~150 bytes for tiny blocks, ~15-65 bytes per IR inst for big ones, at most ~50%
+    // of this bound (IOSUSER_JIT_STATS prints the worst ratio).
+    const size_t n_inst = block.size();
+    const size_t estimate = n_inst * 128 + 2048;
+    // (The old fixed margin, cache/4 or 1 MB, left up to a quarter of every chunk unused.)
+    if (GetRemainingSize() < estimate) {
+#ifdef OAKNUT_DUAL_MAP
+        // Never clear here: other threads may have return addresses in the cache (idle spaces are
+        // reclaimed instead, see TryReclaim). No code memory: emit nothing, the caller leaves Run().
+        const size_t tail = GetRemainingSize();
+        if (!AddChunk(estimate + 8192)) {
+            return EmittedBlockInfo{};
+        }
+        g_tail_waste += tail;
+#else
         ClearCache();
+#endif
     }
 
     UnprotectCodeMemory();
 
+    if (role64 || (role32 && (dynarmic_pcache_record || dynarmic_pcache_find))) {
+        // Purplish pcache: A64 code-space blocks start 16-byte aligned, so a cached block (emission depends on the
+        // entry address mod 8, MoveToScratch1 literals) always matches and verifies against a fresh translation.
+        // A32 spaces pad only while the cache is on, so their code layout is unchanged without it.
+        while (code.xptr<std::uintptr_t>() & 15) {
+            code.NOP();
+        }
+    }
+    const u64 pc_desc = block.Location().Value();
+    const u64 pc_end_desc = block.EndLocation().Value();
+    const IR::Terminal pc_term = block.GetTerminal();
+    const bool pc_interp = (boost::get<IR::Term::Interpret>(&pc_term) != nullptr);
+    const size_t start_off = static_cast<size_t>(code.offset());
+    // Purplish profiling (IOSUSER_JIT_BLOCKMAP=<file>): one line per emitted block, "host size guest_desc ir_insts",
+    // to map sampled host PCs back to guest code. IOSUSER_JIT_DUMPPC=<hex pc>[,<hex pc>...]: those blocks' IR and
+    // host code on stderr.
+    static FILE* blockmap = [] { const char* e = std::getenv("IOSUSER_JIT_BLOCKMAP"); return e ? std::fopen(e, "w") : nullptr; }();
+    static const std::vector<u32> dump_pcs = [] {
+        std::vector<u32> v;
+        if (const char* e = std::getenv("IOSUSER_JIT_DUMPPC")) for (char* q = const_cast<char*>(e); *q;) { v.push_back((u32)std::strtoul(q, &q, 16)); while (*q == ',') q++; }
+        return v;
+    }();
+    const bool dump_this = !dump_pcs.empty() && std::find(dump_pcs.begin(), dump_pcs.end(), static_cast<u32>(pc_desc)) != dump_pcs.end();
+    if (dump_this) std::fprintf(stderr, "[jitdump] block %08x (desc %llx)\n%s\n", (u32)pc_desc, (unsigned long long)pc_desc, IR::DumpBlock(block).c_str());
     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+    const size_t used = static_cast<size_t>(code.offset()) - start_off;
+    if (blockmap) {
+        static std::mutex bm_mu;
+        std::lock_guard<std::mutex> g(bm_mu);
+        std::fprintf(blockmap, "%llx %zx %llx %zu\n", (unsigned long long)reinterpret_cast<u64>(block_info.entry_point), used, (unsigned long long)pc_desc, n_inst);
+        std::fflush(blockmap);
+    }
+    if (dump_this) {
+        const u32* w = reinterpret_cast<const u32*>(block_info.entry_point);
+        for (size_t i = 0; i < used / 4; i++) std::fprintf(stderr, "[jitdump] %08x %s\n", w[i], Common::DisassembleAArch64(w[i], reinterpret_cast<u64>(w + i)).c_str());
+    }
+    if (static_cast<size_t>(code.offset()) > cur_chunk_size) {
+        std::fprintf(stderr, "[jit] block of %zu bytes (%zu IR insts) overran its chunk (offset %zx > %zx)\n", used, n_inst, (size_t)code.offset(), cur_chunk_size);
+        ASSERT_FALSE("JIT block overran its chunk");
+    }
+    if (used > g_max_block_bytes.load(std::memory_order_relaxed)) {
+        g_max_block_bytes = used;
+        if (JitStatsOn() && used >= 65536) {
+            std::fprintf(stderr, "[jit] largest block so far: %zu bytes (%zu IR insts)\n", used, n_inst);
+        }
+    }
+    const size_t pct = used * 100 / estimate;
+    if (pct > g_max_fill_pct.load(std::memory_order_relaxed)) {
+        g_max_fill_pct = pct;
+        if (JitStatsOn() && pct >= 20) {
+            std::fprintf(stderr, "[jit] worst block size / estimate so far: %zu%% (%zu bytes, %zu IR insts); chunk tails left unused %zu KB\n", pct, used, n_inst, (size_t)(g_tail_waste.load() >> 10));
+        }
+    }
 
-    ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+    {
+        static std::atomic<u64> total_blocks{0};
+        const u64 nb = ++total_blocks;
+        if (JitStatsOn() && (nb & 0xffff) == 0) {
+            std::fprintf(stderr, "[jit] blocks emitted (all spaces): %llu; this space %zu blocks / %zu buckets, %zu refs / %zu buckets, %zu link sites\n",
+                         (unsigned long long)nb, block_entries.size(), block_entries.bucket_count(), block_references.size(), block_references.bucket_count(), link_sites.size());
+        }
+    }
 
-    Link(block_info);
-    RelinkForDescriptor(block.Location(), block_info.entry_point);
-
-    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
-    ProtectCodeMemory();
+    for (const auto& [offset, patch] : block_info.fastmem_patch_info) {
+        fastmem_patches.insert_or_assign(block_info.entry_point + offset, patch);
+    }
+    FinishBlock(block_info, block.Location());
 
     RegisterNewBasicBlock(block, block_info);
 
+    if (auto* const rec = dynarmic_pcache_record; rec && PcacheRole() && block_info.pcache_ok && !pc_interp && block_info.fastmem_patch_info.empty()) {
+        // Purplish pcache: offer the block (bytes as linked; the loader re-links every relocation and link site).
+        if (const u64 h = GuestHash(pc_desc, pc_end_desc)) {
+            std::vector<DynarmicPcacheReloc> rel;
+            std::vector<DynarmicPcacheLink> lnk;
+            rel.reserve(block_info.relocations.size());
+            lnk.reserve(block_info.block_relocations.size());
+            for (const auto& r : block_info.relocations) {
+                rel.push_back({static_cast<u32>(r.code_offset), static_cast<u32>(r.target)});
+            }
+            for (const auto& l : block_info.block_relocations) {
+                lnk.push_back({l.target.Value(), l.code_offset, static_cast<u32>(l.type)});
+            }
+            const DynarmicPcacheBlock b{pc_desc, pc_end_desc, h, reinterpret_cast<const uint8_t*>(block_info.entry_point),
+                                        static_cast<u32>(block_info.size), static_cast<u32>(reinterpret_cast<u64>(block_info.entry_point) & 15),
+                                        rel.data(), static_cast<u32>(rel.size()), lnk.data(), static_cast<u32>(lnk.size())};
+            rec(PcacheRole(), &b);
+        }
+    }
+
     return block_info;
+}
+
+void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location) {
+    Link(block_info);
+    // Purplish (S1): flush the new block from the icache before any other block can branch to it.
+    // RelinkForDescriptor patches live blocks that other threads of a shared space may be running;
+    // flushing only afterwards let such a thread jump into stale icache lines (e.g. zeros prefetched
+    // past the previous block's end) -> SIGILL on a valid instruction.
+    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+    {
+        // Purplish: published only now (GetOrEmit's hit path takes no space_mutex). Self-references Link left
+        // unlinked are patched by the relink below.
+        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        ASSERT(block_entries.insert({location, block_info.entry_point}).second);
+    }
+    RelinkForDescriptor(location, block_info.entry_point);
+    ProtectCodeMemory();
+}
+
+// Purplish pcache: a cached block (dynarmic_pcache_find, guest code verified by hash) copied in at the same
+// alignment mod 16 and linked like a fresh one. nullptr: none, or no code memory (the caller translates).
+CodePtr AddressSpace::InstallCached(IR::LocationDescriptor descriptor) {
+    const DynarmicPcacheBlock* b = dynarmic_pcache_find(
+        PcacheRole(), descriptor.Value(),
+        [](void* ctx, uint64_t d, uint64_t e) -> uint64_t { return static_cast<AddressSpace*>(ctx)->GuestHash(d, e); }, this);
+    if (!b || (b->code_size & 3) || b->align >= 16 || (b->align & 3)) {
+        return nullptr;
+    }
+    const size_t need = b->code_size + 64;
+    if (GetRemainingSize() < need) {
+#ifdef OAKNUT_DUAL_MAP
+        const size_t tail = GetRemainingSize();
+        if (!AddChunk(need + 8192)) {
+            return nullptr;
+        }
+        g_tail_waste += tail;
+#else
+        return nullptr;
+#endif
+    }
+
+    UnprotectCodeMemory();
+    while ((code.xptr<std::uintptr_t>() & 15) != b->align) {
+        code.NOP();
+    }
+    EmittedBlockInfo block_info;
+    block_info.entry_point = code.xptr<CodePtr>();
+    block_info.size = b->code_size;
+    const u32* w = reinterpret_cast<const u32*>(b->code);
+    for (u32 i = 0; i < b->code_size / 4; ++i) {
+        code.dw(w[i]);
+    }
+    block_info.relocations.reserve(b->n_relocs);
+    for (u32 i = 0; i < b->n_relocs; ++i) {
+        block_info.relocations.push_back(Relocation{static_cast<std::ptrdiff_t>(b->relocs[i].offset), static_cast<LinkTarget>(b->relocs[i].target)});
+    }
+    block_info.block_relocations.reserve(b->n_links);
+    for (u32 i = 0; i < b->n_links; ++i) {
+        block_info.block_relocations.push_back(BlockRelocation{IR::LocationDescriptor{b->links[i].target}, b->links[i].offset, static_cast<BlockRelocationType>(b->links[i].type)});
+    }
+    const u64 end_desc = b->end_desc;
+    FinishBlock(block_info, descriptor);
+    RegisterCachedBlock(descriptor.Value(), end_desc);
+    return block_info.entry_point;
 }
 
 void AddressSpace::Link(EmittedBlockInfo& block_info) {
     using namespace oaknut;
     using namespace oaknut::util;
 
+    // Helpers of the chunk this block lives in (each chunk has its own copy, within B/BL range).
+    const PreludeInfo& prelude_info = *FindChunk(block_info.entry_point).helpers;
+
     for (auto [ptr_offset, target] : block_info.relocations) {
-        CodeGenerator c{mem.ptr(), mem.ptr()};
-        c.set_xptr(reinterpret_cast<u32*>(block_info.entry_point + ptr_offset));
+        auto c = MakeCodeGeneratorAt(block_info.entry_point + ptr_offset);
 
         switch (target) {
         case LinkTarget::ReturnToDispatcher:
@@ -265,35 +1074,61 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
         }
     }
 
-    for (auto [target_descriptor, list] : block_info.block_relocations) {
-        block_references[target_descriptor].insert(block_info.entry_point);
-        LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
+    for (const auto& [target_descriptor, code_offset, type] : block_info.block_relocations) {
+        const CodePtr site = block_info.entry_point + code_offset;
+        {
+            auto [ref, inserted] = block_references.try_emplace(target_descriptor, kNoSite);
+            link_sites.push_back(LinkSite{site, ref->second, type});
+            ref.value() = static_cast<u32>(link_sites.size() - 1);
+        }
+        CodePtr target_ptr = Get(target_descriptor);
+        static const bool xlink = [] { const char* e = std::getenv("IOSUSER_JIT_XLINK"); return e && std::atoi(e) != 0; }();
+        if (!target_ptr && sc_space && xlink) {
+            // Direct link into the cross-task shared space (translated now if needed; never invalidated).
+            const u32 pc = static_cast<u32>(target_descriptor.Value());
+            if (InSharedRange(pc)) {
+                CodePtr t = sc_space->GetOrEmit(target_descriptor);
+                const auto d = t ? Distance(block_info.entry_point, t) : kBranchReach;
+                if (t && d > -kBranchReach && d < kBranchReach) {
+                    target_ptr = t;
+                } else {
+                    CountFarLink("xlink");
+                }
+            }
+        }
+        LinkBlockLink(site, target_ptr, type);
     }
 }
 
-void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list) {
+void AddressSpace::LinkBlockLink(const CodePtr site, const CodePtr target_ptr, const BlockRelocationType type) {
     using namespace oaknut;
     using namespace oaknut::util;
 
-    for (auto [ptr_offset, type] : block_relocations_list) {
-        CodeGenerator c{mem.ptr(), mem.ptr()};
-        c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+    {
+        auto c = MakeCodeGeneratorAt(site);
 
         switch (type) {
         case BlockRelocationType::Branch:
             if (target_ptr) {
-                c.B((void*)target_ptr);
+                const s64 d = Distance(site, target_ptr);
+                if (d > -kBranchReach && d < kBranchReach) {
+                    c.B((void*)target_ptr);
+                } else {
+                    CountFarLink("branch");
+                    c.NOP();  // unlinked form: falls through to the dispatcher path
+                }
             } else {
                 c.NOP();
             }
             break;
-        case BlockRelocationType::MoveToScratch1:
-            if (target_ptr) {
-                c.ADRL(Xscratch1, (void*)target_ptr);
-            } else {
-                c.ADRL(Xscratch1, prelude_info.return_to_dispatcher);
-            }
+        case BlockRelocationType::MoveToScratch1: {
+            // LDR Xscratch1, literal at site + 8 (see EmitBlockLinkRelocation): store the literal atomically.
+            const ChunkRef& ch = FindChunk(site);
+            const void* t = target_ptr ? (const void*)target_ptr : (const void*)ch.helpers->return_to_dispatcher;
+            auto* slot = reinterpret_cast<std::atomic<u64>*>(reinterpret_cast<std::byte*>(ch.rw) + (reinterpret_cast<u64>(site) + 8 - ch.rx));
+            slot->store(reinterpret_cast<u64>(t), std::memory_order_release);
             break;
+        }
         default:
             ASSERT_FALSE("Invalid BlockRelocationType");
         }
@@ -301,40 +1136,36 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
 }
 
 void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
-    for (auto code_ptr : block_references[target_descriptor]) {
-        if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
-            const EmittedBlockInfo& block_info = block_iter->second;
-
-            if (auto relocation_iter = block_info.block_relocations.find(target_descriptor); relocation_iter != block_info.block_relocations.end()) {
-                LinkBlockLinks(block_info.entry_point, target_ptr, relocation_iter->second);
-            }
-
-            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+    const auto ref = block_references.find(target_descriptor);
+    if (ref == block_references.end()) {
+        return;
+    }
+    for (u32 i = ref->second; i != kNoSite; i = link_sites[i].next) {
+        const LinkSite& s = link_sites[i];
+        LinkBlockLink(s.site, target_ptr, s.type);
+        // Purplish: MoveToScratch1 only rewrites the data literal its LDR reads (data side, release
+        // store): no instruction bytes change, so no icache flush. Only a Branch site needs one.
+        if (s.type == BlockRelocationType::Branch) {
+            mem.invalidate(reinterpret_cast<u32*>(s.site), 4);
         }
     }
 }
 
 FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+    std::lock_guard<std::recursive_mutex> space_lock(space_mutex);
     {
         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
 
-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
-        if (!entry_point) {
-            goto fail;
-        }
-
-        const auto block_info = block_infos.find(entry_point);
-        if (block_info == block_infos.end()) {
-            goto fail;
-        }
-
-        const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
-        if (patch_entry == block_info->second.fastmem_patch_info.end()) {
+        const auto patch_entry = fastmem_patches.find(host_ptr);
+        if (patch_entry == fastmem_patches.end()) {
             goto fail;
         }
 
         const auto fc = patch_entry->second.fc;
 
+        if (auto* const hook = dynarmic_perf_hook) {
+            hook(4, 0, 0, 0);
+        }
         if (patch_entry->second.recompile) {
             const auto marker = patch_entry->second.marker;
             fastmem_manager.MarkDoNotFastmem(marker);

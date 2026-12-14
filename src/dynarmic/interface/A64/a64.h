@@ -128,6 +128,21 @@ public:
      */
     std::vector<std::string> Disassemble() const;
 
+    /**
+     * Guest PCs in [lo, hi) are translated into, and run from, the code space of `owner` (shared by
+     * every Jit pointed at it; owner must outlive them and run nothing itself). The owner's callbacks
+     * must route to the calling thread's Jit, and its processor_id_fn must name that thread's processor.
+     * [lo2, hi2): a second range for the same space (Purplish: dyld), empty when lo2 == hi2.
+     */
+    void SetSharedCodeRange(Jit& owner, std::uint64_t lo, std::uint64_t hi, std::uint64_t lo2 = 0, std::uint64_t hi2 = 0);
+
+    /**
+     * Guest PCs outside the shared code range are translated into, and run from, the code space of `owner`
+     * (one per guest task, shared by its threads; same requirements as SetSharedCodeRange). nullptr: own space.
+     * Cache invalidations of this Jit apply to that space too. ClearCache does not: switch to a fresh owner.
+     */
+    void SetTaskSpace(Jit* owner);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

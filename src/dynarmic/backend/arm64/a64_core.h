@@ -16,13 +16,19 @@ public:
 
     HaltReason Run(A64AddressSpace& process, A64JitState& thread_ctx, volatile u32* halt_reason) {
         const auto location_descriptor = thread_ctx.GetLocationDescriptor();
-        const auto entry_point = process.GetOrEmit(location_descriptor);
+        const auto entry_point = process.Route(location_descriptor, &thread_ctx.lookup_cache);
+        if (!entry_point) {
+            return HaltReason::CodeMemoryLow;  // code pool exhausted: the caller waits and retries
+        }
         return process.prelude_info.run_code(entry_point, &thread_ctx, halt_reason);
     }
 
     HaltReason Step(A64AddressSpace& process, A64JitState& thread_ctx, volatile u32* halt_reason) {
         const auto location_descriptor = A64::LocationDescriptor{thread_ctx.GetLocationDescriptor()}.SetSingleStepping(true);
-        const auto entry_point = process.GetOrEmit(location_descriptor);
+        const auto entry_point = process.Route(location_descriptor, &thread_ctx.lookup_cache);
+        if (!entry_point) {
+            return HaltReason::CodeMemoryLow;
+        }
         return process.prelude_info.step_code(entry_point, &thread_ctx, halt_reason);
     }
 };

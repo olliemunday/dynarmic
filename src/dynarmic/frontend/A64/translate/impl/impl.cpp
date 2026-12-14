@@ -14,8 +14,9 @@
 namespace Dynarmic::A64 {
 
 bool TranslatorVisitor::InterpretThisInstruction() {
-    ir.SetTerm(IR::Term::Interpret(*ir.current_location));
-    return false;
+    // Purplish: the arm64 backend has no interpreter (the Interpret terminal asserts and aborts the host):
+    // an instruction dynarmic cannot translate traps to the guest as an undefined instruction (SIGILL).
+    return RaiseException(Exception::UnallocatedEncoding);
 }
 
 bool TranslatorVisitor::UnpredictableInstruction() {

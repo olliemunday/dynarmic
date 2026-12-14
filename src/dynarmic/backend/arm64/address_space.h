@@ -6,6 +6,12 @@
 #pragma once
 
 #include <map>
+#include <deque>
+#include <atomic>
+#include <memory>
+#include <vector>
+#include <mutex>
+#include <shared_mutex>
 #include <optional>
 
 #include <mcl/stdint.hpp>
@@ -20,7 +26,41 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/location_descriptor.h"
 
+// Purplish perf hook (address_space.cpp; null unless the host turns it on).
+extern "C" void (*dynarmic_perf_hook)(int kind, unsigned long long ns, unsigned long long a, unsigned long long b);
+
 namespace Dynarmic::Backend::Arm64 {
+
+// Purplish: per-Jit dispatcher lookup cache (lock-free hit path of Resolve). Direct-mapped, descriptor ->
+// host code pointer. Owned by one Jit (allocated on its first miss) and only touched by the thread running
+// that Jit. Each entry carries the lookup_gen of the space it came from; generations are unique across
+// all spaces (one global source), so a tag that equals the target space's current generation proves the
+// entry came from that space after its last drop. PURPLISH_JIT_LOOKUP_CACHE / IOSUSER_JIT_LOOKUP_CACHE:
+// 0 = always take the space lock (old path), 1 = cache (default).
+struct LookupCache {
+    static constexpr unsigned kBits = 11;  // 2048 entries, 64 KB per Jit
+    static constexpr u64 kHashMul = 0x9E3779B97F4A7C15ull;
+    struct Entry {
+        u64 desc;
+        CodePtr ptr;
+        u64 gen;                        // 0 = empty (generations start at 1)
+        const std::atomic<u64>* genp;   // lookup_gen of the space ptr came from; &kNever = always miss
+    };
+    // Holds ~0, which no generation reaches: empty entries (and entries Resolve wants to see again,
+    // for hit counting) point here so the dispatcher's inline probe misses them.
+    static const std::atomic<u64> kNever;
+    static size_t Index(u64 desc) { return static_cast<size_t>((desc * kHashMul) >> (64 - kBits)); }
+    LookupCache() { Flush(); }
+    void Flush();
+    Entry e[size_t(1) << kBits];
+};
+static_assert(sizeof(LookupCache::Entry) == 32);  // EmitLookupProbe indexes with LSL 5
+
+// Dispatcher fast path: probes the running Jit's LookupCache inline (the same hit rule as Resolve /
+// Route: desc equal and entry gen equal to the source space's current lookup_gen, acquire). Expects the
+// descriptor key in X0; branches to the block on a hit, falls through on a miss (key still in X0).
+// cache_offset: offsetof(JitState, lookup_cache). Clobbers X1-X3 and Xscratch0.
+void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset);
 
 class AddressSpace {
 public:
@@ -31,17 +71,60 @@ public:
 
     CodePtr Get(IR::LocationDescriptor descriptor);
 
-    // Returns "most likely" LocationDescriptor assocated with the emitted code at that location
-    std::optional<IR::LocationDescriptor> ReverseGetLocation(CodePtr host_pc);
+    // gen_out (optional): lookup_gen read under space_mutex, valid for the returned pointer.
+    CodePtr GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out = nullptr);
 
-    // Returns "most likely" entry_point associated with the emitted code at that location
-    CodePtr ReverseGetEntryPoint(CodePtr host_pc);
-
-    CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+    // Cross-task code sharing: PCs in [sc_lo, sc_hi) are translated into sc_space (shared by every task),
+    // everything else into the space of the task running on this host thread (tls_private).
+    // cache: the calling Jit's lookup cache slot (A32JitState::lookup_cache), or nullptr.
+    CodePtr Resolve(IR::LocationDescriptor descriptor, LookupCache** cache = nullptr);
+    // Perf hook: report this thread's pending lookup counts (hook kind 6) if at least `min` lookups.
+    static void FlushLookupCounts(u32 min);
+    static bool LookupCacheOn();
+    AddressSpace* sc_space = nullptr;
+    u32 sc_lo = 0;
+    u32 sc_hi = 0;
+    u32 sc_lo2 = 0;  // second shared range (A32: dyld's text), empty when 0
+    u32 sc_hi2 = 0;
+    bool InSharedRange(u32 pc) const { return (pc >= sc_lo && pc < sc_hi) || (pc >= sc_lo2 && pc < sc_hi2); }
+    static thread_local AddressSpace* tls_private;
 
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
 
     void ClearCache();
+    size_t UsedBytes() const;
+    size_t BlockCount() const { return block_entries.size(); }
+
+    // --- Code pool pressure (growth chunks come from a fixed pool, cpu/dual_map.cpp) ---
+    // A per-task space can be emptied (growth chunks back to the pool, tables cleared, chunk 0 reset to
+    // its prelude) only while no thread can come back into its code. A thread counts as active from
+    // Run() entry to exit, except while it is parked: inside a callback (SVC) called from shared-cache
+    // code, where the host stack holds no return address into this space; its RSB entries (which may
+    // point into this space) are scrubbed on unpark if the space was emptied meanwhile.
+    bool reclaimable = true;  // false for the cross-task shared-cache space
+    unsigned char role64 = 0;  // A64 (stats only): 0 per-thread, 1 shared-cache space, 2 per-task space
+    // Purplish pcache role of an A32 space (pcache.h): 3 for every A32 space (A32AddressSpace sets it), 0 = never cached.
+    unsigned char role32 = 0;
+    // pcache.h role: the A64 role, else the A32 one; 0 = this space neither records nor installs cached blocks.
+    int PcacheRole() const { return role64 ? role64 : role32; }
+    std::atomic<int> active_threads{0};
+    // Purplish: time (ns, coarse) of the last EnterActive (relaxed): ReclaimIdleSpaces empties the space idle
+    // longest first (a suspended app's space before one that ran a moment ago).
+    std::atomic<long long> last_active{0};
+    std::atomic<bool> reclaiming{false};
+    std::atomic<u64> reclaim_gen{0};
+    std::atomic<size_t> reserved_bytes{0};  // chunk 0 + growth chunks
+    std::atomic<size_t> tail_bytes{0};      // unused ends of retired chunks
+    void EnterActive();
+    void LeaveActive() { active_threads.fetch_sub(1, std::memory_order_seq_cst); }
+    // Empties this space if no thread is active in it (try-lock; false if busy, active or empty).
+    bool TryReclaim();
+    // Empties idle per-task spaces, largest first, until about `want` bytes are back in the pool.
+    // Returns the bytes freed.
+    static size_t ReclaimIdleSpaces(size_t want, const AddressSpace* except);
+    // Halt word of the Jit running on this host thread (set with tls_private), for CodeMemoryLow.
+    static thread_local volatile u32* tls_halt;
+    const void* ReturnToDispatcher() const { return prelude_info.return_to_dispatcher; }
 
     void DumpDisassembly() const;
 
@@ -62,23 +145,128 @@ protected:
     }
 
     size_t GetRemainingSize();
+    // Opens a new chunk of at least min_size bytes (helpers included); helpers (memory trampolines,
+    // dispatcher, ...) are re-emitted at its head so every call from a block stays within B/BL range.
+    // When the pool cannot supply it: reclaims idle per-task spaces, then tries smaller chunks down to
+    // min_size; false (nothing changed) if even that fails.
+    bool AddChunk(size_t min_size = 0);
+    void RegisterSpace();    // in the pool-pressure registry (called by the final class, constructed)
+    void UnregisterSpace();  // before the final class's members go
+    virtual void OnReclaim() {}
+    // CodeGenerator writing through the writable view of the chunk that contains executable address xp.
+    oaknut::CodeGenerator MakeCodeGeneratorAt(CodePtr xp);
     EmittedBlockInfo Emit(IR::Block ir_block);
+    // Purplish persistent block cache (pcache.h): shared tail of Emit and InstallCached (tables, links, icache).
+    void FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location);
+    // A cached block for descriptor (hook dynarmic_pcache_find) copied in and linked; nullptr if none / no room.
+    CodePtr InstallCached(IR::LocationDescriptor descriptor);
+    // Hash of the guest code a block [desc, end_desc) was translated from; 0 = this space does not cache.
+    virtual u64 GuestHash(u64 /*desc*/, u64 /*end_desc*/) { return 0; }
+    virtual void RegisterCachedBlock(u64 /*desc*/, u64 /*end_desc*/) {}
     void Link(EmittedBlockInfo& block);
-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+    void LinkBlockLink(CodePtr site, CodePtr target_ptr, BlockRelocationType type);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
 
     FakeCall FastmemCallback(u64 host_pc);
 
     const size_t code_cache_size;
+    // Guards block tables and code patching when several Jits share this space.
+    std::recursive_mutex space_mutex;
+    // Purplish: block_entries changes take this exclusively (while holding space_mutex), so GetOrEmit's hit path
+    // can look up under a shared lock without space_mutex. An entry is inserted only after its code is flushed.
+    std::shared_mutex table_mu;
+    // Perf hook only (written when dynarmic_perf_hook is set): what the space_mutex holder is doing, read
+    // by a thread that has to wait for it. 0 lookup, 1 compile, 2 invalidate/clear, 3 other (reclaim).
+    std::atomic<u8> perf_holder{0};
+    // Perf hook: take space_mutex, timing the wait; returns hook kind-0/1/5 `a` (shared-cache bit | cause << 1).
+    unsigned long long PerfLock(std::unique_lock<std::recursive_mutex>& lk, unsigned long long& wait_ns, u8 doing);
+    // Lookup cache validity (see LookupCache). Bumped under space_mutex, before the tables change, whenever
+    // blocks are dropped or code memory may be reused: InvalidateBasicBlocks (if it drops any), ClearCache,
+    // TryReclaim. Own cache line: read by every thread's hit path, written rarely.
+    alignas(64) std::atomic<u64> lookup_gen;
+    void BumpLookupGen();
+    char lookup_gen_pad[64 - sizeof(std::atomic<u64>)];
+
+    // Second-level lookup table shared by every Jit of this space, read without a lock (seqlock per entry),
+    // in front of table_mu + block_entries. Filled from GetOrEmit's table hit; an entry is used only if its
+    // gen equals lookup_gen (the rule LookupCache uses), so dropped blocks are never returned.
+    struct L2Entry {
+        std::atomic<u64> seq{0};  // odd while a writer fills it
+        std::atomic<u64> desc{0};
+        std::atomic<CodePtr> ptr{nullptr};
+        std::atomic<u64> gen{0};  // 0 = empty
+    };
+    static constexpr unsigned kL2Bits = 10;  // 1024 entries, 32 KB per space
+    std::unique_ptr<L2Entry[]> l2{new L2Entry[size_t(1) << kL2Bits]};
+    static size_t L2Index(u64 desc) { return static_cast<size_t>((desc * LookupCache::kHashMul) >> (64 - kL2Bits)); }
+
+public:
+    // Number of Jits attached to this space (set by the Jit interface).
+    std::atomic<int> shared_space_users{0};
+
+protected:
     oaknut::CodeBlock mem;
     oaknut::CodeGenerator code;
 
+    struct PreludeInfo;
+    // Emits the per-chunk helpers (trampolines, return_to_dispatcher, return_from_run_code) at `code`.
+    virtual void EmitChunkHelpers(PreludeInfo& pi);
+
+    // Growth chunks (code cache that grows instead of being cleared). Each chunk carries its own copy
+    // of the helpers, or reuses those of an earlier chunk when they are within B/BL range of all of it,
+    // so chunks need not be within B/BL range of each other or of chunk 0; block links
+    // between far chunks fall back to the dispatcher (LinkBlockLinks).
+    struct Chunk;
+    struct ChunkRef {
+        u64 rx;
+        u32* rw;
+        size_t size;
+        const PreludeInfo* helpers;
+        u64 helpers_lo, helpers_hi;  // executable range of those helpers (may be in another chunk)
+    };
+    const ChunkRef& FindChunk(CodePtr xp) const;
+    std::vector<std::unique_ptr<Chunk>> extra_chunks;
+    std::map<u64, ChunkRef> chunk_index;  // by executable base; includes chunk 0
+    ChunkRef cur_ref;                     // chunk `code` currently emits into
+    size_t cur_chunk_size;
+
+    // Block tables, kept small: a space can hold hundreds of thousands of blocks (shared-cache space).
+    // Keys are 2/4-aligned guest PCs (plus mode bits); std::hash is identity, so mix before masking.
+    struct DescriptorHash {
+        size_t operator()(const IR::LocationDescriptor& d) const noexcept {
+            u64 x = d.Value();
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdull;
+            x ^= x >> 33;
+            return static_cast<size_t>(x);
+        }
+    };
+
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
-    tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
-    std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
-    tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+    tsl::robin_map<IR::LocationDescriptor, CodePtr, DescriptorHash> block_entries;
+
+    // Every block-link site ever emitted, chained per target descriptor (block_references maps a
+    // target to the index of its newest site). Append-only until ClearCache; sites of invalidated
+    // blocks stay (their code may still be running), as the old per-block infos did.
+    static constexpr u32 kNoSite = ~u32(0);
+    struct LinkSite {
+        CodePtr site;
+        u32 next;
+        BlockRelocationType type;
+    };
+    std::deque<LinkSite> link_sites;
+    tsl::robin_map<IR::LocationDescriptor, u32, DescriptorHash> block_references;
+
+    // Fastmem patch points by absolute host PC (empty in page-table mode).
+    tsl::robin_map<CodePtr, FastmemPatchInfo> fastmem_patches;
+
+public:
+    // Pre-size the block tables for a space expected to hold about `blocks` blocks (avoids rehash
+    // peaks: during a rehash the old and new bucket arrays coexist).
+    void ReserveBlockTables(size_t blocks);
+
+protected:
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;
@@ -133,6 +321,22 @@ protected:
         void* add_ticks;
         void* get_ticks_remaining;
     } prelude_info;
+
+    struct Chunk {
+        Chunk(size_t n, const void* near_hint)
+#ifdef OAKNUT_DUAL_MAP
+                : mem(n, near_hint)
+#else
+                : mem(n)
+#endif
+                , size(n) {
+            (void)near_hint;
+        }
+        oaknut::CodeBlock mem;
+        size_t size;
+        PreludeInfo helpers{};
+        ExceptionHandler eh;
+    };
 };
 
 }  // namespace Dynarmic::Backend::Arm64

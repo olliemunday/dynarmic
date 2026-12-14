@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include <dynarmic/common/spin_lock.h>
@@ -35,6 +36,23 @@ public:
         static_assert(std::is_trivially_copyable_v<T>);
         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
 
+        if (fast) {
+            // Purplish: no lock. Record the bucket version before the read; any STREX that lands in
+            // the bucket afterwards (or is in flight now: odd version) makes ours fail. A STREX holds
+            // its bucket only for one store, so wait a little for an odd version to clear first.
+            Reservation& r = reservations[processor_id];
+            std::atomic<std::uint64_t>& bucket = BucketFor(masked_address);
+            std::uint64_t v = bucket.load(std::memory_order_acquire);
+            for (int spin = 0; (v & 1) && spin < 128; spin++) {
+                v = bucket.load(std::memory_order_acquire);
+            }
+            r.version = v;
+            r.address = masked_address;
+            const T value = op();
+            std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+            return value;
+        }
+
         Lock();
         exclusive_addresses[processor_id] = masked_address;
         const T value = op();
@@ -50,6 +68,28 @@ public:
     template<typename T, typename Function>
     bool DoExclusiveOperation(size_t processor_id, VAddr address, Function op) {
         static_assert(std::is_trivially_copyable_v<T>);
+        if (fast) {
+            // Purplish: own the reservation's bucket (version v -> v+1, odd = held) only if nothing
+            // stored to it since our LDREX; write while holding it, release as v+2. Every other
+            // reservation in the bucket (same address or a hash collision) then fails its STREX.
+            const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
+            Reservation& r = reservations[processor_id];
+            const bool match = r.address == masked_address;
+            std::uint64_t v = r.version;
+            r.address = INVALID_EXCLUSIVE_ADDRESS;
+            if (!match || (v & 1)) {
+                return false;
+            }
+            std::atomic<std::uint64_t>& bucket = BucketFor(masked_address);
+            if (!bucket.compare_exchange_strong(v, v + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return false;
+            }
+            T saved_value;
+            std::memcpy(&saved_value, exclusive_values[processor_id].data(), sizeof(T));
+            const bool result = op(saved_value);
+            bucket.store(v + 2, std::memory_order_release);
+            return result;
+        }
         if (!CheckAndClear(processor_id, address)) {
             return false;
         }
@@ -83,6 +123,25 @@ private:
     SpinLock lock;
     std::vector<VAddr> exclusive_addresses;
     std::vector<Vector> exclusive_values;
+
+    // Purplish O(1) monitor (PURPLISH_EXCL_FAST / IOSUSER_EXCL_FAST, default 1; 0 = the scan above).
+    // Buckets hashed by address, each a version counter (odd while a STREX holds it). A reservation is
+    // touched only by its own processor's thread (and ClearProcessor), so it needs no lock.
+    struct alignas(64) Reservation {
+        VAddr address = INVALID_EXCLUSIVE_ADDRESS;
+        std::uint64_t version = 0;
+    };
+    struct alignas(64) Bucket {
+        std::atomic<std::uint64_t> version{0};
+    };
+    static constexpr size_t BUCKET_BITS = 12;  // 4096 buckets, one cache line each
+    std::atomic<std::uint64_t>& BucketFor(VAddr address) {
+        const std::uint64_t h = (address >> 2) * 0x9E37'79B9'7F4A'7C15ull;
+        return buckets[h >> (64 - BUCKET_BITS)].version;
+    }
+    bool fast = false;
+    std::vector<Reservation> reservations;
+    std::unique_ptr<Bucket[]> buckets;
 };
 
 }  // namespace Dynarmic

@@ -93,17 +93,22 @@ enum class BlockRelocationType {
     MoveToScratch1,
 };
 
+// One block-link site: the instruction(s) at code_offset get patched to reach `target`.
 struct BlockRelocation {
-    std::ptrdiff_t code_offset;
+    IR::LocationDescriptor target;
+    u32 code_offset;
     BlockRelocationType type;
 };
 
+// Result of emitting one block. Only used while the block is linked (AddressSpace::Emit); the
+// address space keeps no per-block copy of it (link sites and fastmem patches go to flat tables).
 struct EmittedBlockInfo {
     CodePtr entry_point;
     size_t size;
     std::vector<Relocation> relocations;
-    tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+    std::vector<BlockRelocation> block_relocations;
     tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
+    bool pcache_ok = true;  // Purplish: false if the code embeds an absolute host address (not cacheable)
 };
 
 struct EmitConfig {

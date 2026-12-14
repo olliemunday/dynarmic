@@ -46,11 +46,28 @@ bool TranslatorVisitor::STP_LDP_gen(Imm<2> opc, bool not_postindex, bool wback, 
     case IR::MemOp::STORE: {
         const IR::U32U64 data1 = X(datasize, Rt);
         const IR::U32U64 data2 = X(datasize, Rt2);
+        if (datasize == 64) {
+            // One 16-byte write (Purplish), the store side of the LDP case below: objc fills a method-cache
+            // bucket {sel, imp} with one STP, and readers must never see the new sel with the old imp.
+            const IR::U128 pair = ir.Pack2x64To1x128(IR::U64{data1}, IR::U64{data2});
+            Mem(address, 16, IR::AccType::NORMAL, pair);
+            break;
+        }
         Mem(address, dbytes, IR::AccType::NORMAL, data1);
         Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL, data2);
         break;
     }
     case IR::MemOp::LOAD: {
+        if (datasize == 64 && !signed_) {
+            // One 16-byte read (Purplish): an aligned LDP Xt1, Xt2 is single-copy atomic on Apple cores, and
+            // guest code relies on it (objc_msgSend loads a method-cache bucket {sel, imp} with one LDP while
+            // other threads fill buckets imp-then-sel). Two separate 8-byte reads can be reordered by the host
+            // and pair a new sel with an old imp.
+            const IR::U128 pair = Mem(address, 16, IR::AccType::NORMAL);
+            X(64, Rt, ir.VectorGetElement(64, pair, 0));
+            X(64, Rt2, ir.VectorGetElement(64, pair, 1));
+            break;
+        }
         const IR::U32U64 data1 = Mem(address, dbytes, IR::AccType::NORMAL);
         const IR::U32U64 data2 = Mem(ir.Add(address, ir.Imm64(dbytes)), dbytes, IR::AccType::NORMAL);
         if (signed_) {

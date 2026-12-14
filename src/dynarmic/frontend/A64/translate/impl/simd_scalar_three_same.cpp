@@ -357,6 +357,32 @@ bool TranslatorVisitor::FCMGT_reg_2(bool sz, Vec Vm, Vec Vn, Vec Vd) {
     return ScalarFPCompareRegister(*this, sz, Vm, Vn, Vd, FPComparisonType::GT);
 }
 
+// SQRSHL / UQRSHL (Purplish): a lane whose shift (signed low byte of the Vm element) is negative is a
+// rounding right shift, which cannot saturate (SRSHL / URSHL); otherwise rounding has no effect and it is
+// the saturating left shift (SQSHL / UQSHL, which also sets QC).
+static IR::U128 RoundingSaturatingShiftLeft(IREmitter& ir, size_t esize, const IR::U128& a, const IR::U128& b, bool is_signed) {
+    const IR::U128 neg = ir.VectorArithmeticShiftRight(esize, ir.VectorLogicalShiftLeft(esize, b, static_cast<u8>(esize - 8)), static_cast<u8>(esize - 1));
+    const IR::U128 rnd = is_signed ? ir.VectorRoundingShiftLeftSigned(esize, a, b) : ir.VectorRoundingShiftLeftUnsigned(esize, a, b);
+    const IR::U128 sat = is_signed ? ir.VectorSignedSaturatedShiftLeft(esize, a, b) : ir.VectorUnsignedSaturatedShiftLeft(esize, a, b);
+    return ir.VectorOr(ir.VectorAnd(rnd, neg), ir.VectorAndNot(sat, neg));
+}
+
+bool TranslatorVisitor::SQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t esize = 8U << size.ZeroExtend();
+    const IR::U128 operand1 = ir.ZeroExtendToQuad(ir.VectorGetElement(esize, V(128, Vn), 0));
+    const IR::U128 operand2 = ir.ZeroExtendToQuad(ir.VectorGetElement(esize, V(128, Vm), 0));
+    ir.SetQ(Vd, RoundingSaturatingShiftLeft(ir, esize, operand1, operand2, true));
+    return true;
+}
+
+bool TranslatorVisitor::UQRSHL_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    const size_t esize = 8U << size.ZeroExtend();
+    const IR::U128 operand1 = ir.ZeroExtendToQuad(ir.VectorGetElement(esize, V(128, Vn), 0));
+    const IR::U128 operand2 = ir.ZeroExtendToQuad(ir.VectorGetElement(esize, V(128, Vm), 0));
+    ir.SetQ(Vd, RoundingSaturatingShiftLeft(ir, esize, operand1, operand2, false));
+    return true;
+}
+
 bool TranslatorVisitor::SQSHL_reg_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     const size_t esize = 8U << size.ZeroExtend();
 

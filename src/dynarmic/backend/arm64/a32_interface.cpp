@@ -8,25 +8,105 @@
 
 #include <boost/icl/interval_set.hpp>
 #include <mcl/assert.hpp>
+#include <mcl/bit_cast.hpp>
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/backend/arm64/a32_address_space.h"
 #include "dynarmic/backend/arm64/a32_core.h"
 #include "dynarmic/backend/arm64/a32_jitstate.h"
+#include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/interface/A32/a32.h"
+
+#include <cstdlib>
+static bool LookupFlushOnRange() {
+    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_LOOKUP_FLUSH"); return e && std::atoi(e) != 0; }();
+    return on;
+}
 
 namespace Dynarmic::A32 {
 
 using namespace Backend::Arm64;
 
+struct Jit::SharedSpace final {
+    explicit SharedSpace(const A32::UserConfig& conf)
+            : space(conf) {}
+    A32AddressSpace space;
+};
+
 struct Jit::Impl final {
-    Impl(Jit* jit_interface, A32::UserConfig conf)
+    Impl(Jit* jit_interface, A32::UserConfig conf, std::shared_ptr<SharedSpace> shared_in)
             : jit_interface(jit_interface)
             , conf(conf)
-            , current_address_space(conf)
-            , core(conf) {}
+            , shared(shared_in ? std::move(shared_in) : std::make_shared<SharedSpace>(conf))
+            , current_address_space(shared->space)
+            , core(conf) {
+        current_address_space.shared_space_users++;
+        current_state.page_table = conf.page_table;
+    }
+
+    ~Impl() {
+        current_address_space.shared_space_users--;
+        delete current_state.lookup_cache;
+    }
+
+    // For one Run()/Step(): this host thread's private space and halt word, and the thread counted
+    // active in that space (pool reclaim must not empty it under the thread).
+    struct CurSpace {
+        CurSpace(AddressSpace* s, volatile u32* halt)
+                : space(s), old(AddressSpace::tls_private), old_halt(AddressSpace::tls_halt) {
+            s->EnterActive();
+            AddressSpace::tls_private = s;
+            AddressSpace::tls_halt = halt;
+        }
+        ~CurSpace() {
+            AddressSpace::tls_private = old;
+            AddressSpace::tls_halt = old_halt;
+            space->LeaveActive();
+        }
+        AddressSpace* space;
+        AddressSpace* old;
+        volatile u32* old_halt;
+    };
+
+    void Park() {
+        parked_gen = current_address_space.reclaim_gen.load(std::memory_order_seq_cst);
+        current_address_space.LeaveActive();
+    }
+
+    void Unpark() {
+        current_address_space.EnterActive();
+        if (current_address_space.reclaim_gen.load(std::memory_order_seq_cst) == parked_gen || !current_state.run_sp) {
+            return;
+        }
+        // The space was emptied while this thread was parked: its RSB (in the live run_code frame) may
+        // hold code pointers into freed chunks. Make every entry miss (back through the dispatcher).
+        auto* sl = reinterpret_cast<StackLayout*>(current_state.run_sp);
+        const u64 disp = mcl::bit_cast<u64>(current_address_space.ReturnToDispatcher());
+        for (auto& e : sl->rsb) {
+            e.target = ~u64(0);
+            e.code_ptr = disp;
+        }
+    }
+
+    std::pair<size_t, size_t> CodeStats() {
+        return {current_address_space.UsedBytes(), current_address_space.BlockCount()};
+    }
+
+    void ReserveBlockTables(size_t blocks) {
+        current_address_space.ReserveBlockTables(blocks);
+    }
+
+    void SetSharedCodeRange(std::shared_ptr<SharedSpace> sc, std::uint32_t lo, std::uint32_t hi, std::uint32_t lo2, std::uint32_t hi2) {
+        sc_keepalive = sc;
+        sc->space.reclaimable = false;  // threads of every task run in it: never idle
+        current_address_space.sc_space = &sc->space;
+        current_address_space.sc_lo = lo;
+        current_address_space.sc_hi = hi;
+        current_address_space.sc_lo2 = lo2;
+        current_address_space.sc_hi2 = hi2;
+    }
 
     HaltReason Run() {
         ASSERT(!jit_interface->is_executing);
@@ -37,7 +117,11 @@ struct Jit::Impl final {
             jit_interface->is_executing = false;
         };
 
+        CurSpace cur{&current_address_space, &halt_reason};
         HaltReason hr = core.Run(current_address_space, current_state, &halt_reason);
+        if (dynarmic_perf_hook) {
+            AddressSpace::FlushLookupCounts(64);
+        }
 
         PerformRequestedCacheInvalidation(hr);
 
@@ -53,6 +137,7 @@ struct Jit::Impl final {
             jit_interface->is_executing = false;
         };
 
+        CurSpace cur{&current_address_space, &halt_reason};
         HaltReason hr = core.Step(current_address_space, current_state, &halt_reason);
 
         PerformRequestedCacheInvalidation(hr);
@@ -73,7 +158,9 @@ struct Jit::Impl final {
     }
 
     void Reset() {
+        LookupCache* const lc = current_state.lookup_cache;  // owned here, survives the reset
         current_state = {};
+        current_state.lookup_cache = lc;
     }
 
     void HaltExecution(HaltReason hr) {
@@ -106,6 +193,22 @@ struct Jit::Impl final {
         return current_state.Cpsr();
     }
 
+    std::uint32_t& Tpidrro() {
+        return current_state.cp15_tpidrro;
+    }
+
+    std::uint32_t& Tpidrrw() {
+        return current_state.cp15_tpidrrw;
+    }
+
+    void SetPageTable(void* pt) {
+        current_state.page_table = pt;
+    }
+
+    std::shared_ptr<SharedSpace> GetShared() {
+        return shared;
+    }
+
     void SetCpsr(std::uint32_t value) {
         current_state.SetCpsr(value);
     }
@@ -133,7 +236,17 @@ private:
 
             ClearHalt(HaltReason::CacheInvalidation);
 
+            if (!invalidate_entire_cache && LookupFlushOnRange() && current_state.lookup_cache) {
+                current_state.lookup_cache->Flush();   // IOSUSER_JIT_LOOKUP_FLUSH=1: the old flush on every invalidation (A/B)
+            }
             if (invalidate_entire_cache) {
+                // Owning thread, outside Run(). A full clear may follow a shared-range change or a space
+                // swap (entries' genp could then name a space this Jit no longer routes to), so drop the
+                // lookup cache here. Range invalidations need no flush: every drop bumps the space's
+                // lookup_gen (unique across spaces), so stale entries already miss.
+                if (current_state.lookup_cache) {
+                    current_state.lookup_cache->Flush();
+                }
                 current_address_space.ClearCache();
 
                 invalidate_entire_cache = false;
@@ -153,10 +266,13 @@ private:
     Jit* jit_interface;
     A32::UserConfig conf;
     A32JitState current_state{};
-    A32AddressSpace current_address_space;
+    std::shared_ptr<SharedSpace> shared;
+    std::shared_ptr<SharedSpace> sc_keepalive;
+    A32AddressSpace& current_address_space;
     A32Core core;
 
     volatile u32 halt_reason = 0;
+    u64 parked_gen = 0;
 
     std::mutex invalidation_mutex;
     boost::icl::interval_set<u32> invalid_cache_ranges;
@@ -164,7 +280,46 @@ private:
 };
 
 Jit::Jit(UserConfig conf)
-        : impl(std::make_unique<Impl>(this, conf)) {}
+        : impl(std::make_unique<Impl>(this, conf, nullptr)) {}
+
+Jit::Jit(UserConfig conf, std::shared_ptr<SharedSpace> shared)
+        : impl(std::make_unique<Impl>(this, conf, std::move(shared))) {}
+
+std::shared_ptr<Jit::SharedSpace> Jit::GetSharedSpace() {
+    return impl->GetShared();
+}
+
+void Jit::SetSharedCodeRange(std::shared_ptr<SharedSpace> sc, std::uint32_t lo, std::uint32_t hi, std::uint32_t lo2, std::uint32_t hi2) {
+    impl->SetSharedCodeRange(std::move(sc), lo, hi, lo2, hi2);
+}
+
+std::pair<size_t, size_t> Jit::CodeStats() {
+    return impl->CodeStats();
+}
+
+void Jit::ReserveBlockTables(size_t blocks) {
+    impl->ReserveBlockTables(blocks);
+}
+
+void Jit::SetPageTable(void* pt) {
+    impl->SetPageTable(pt);
+}
+
+void Jit::ParkInSharedCode() {
+    impl->Park();
+}
+
+void Jit::UnparkFromSharedCode() {
+    impl->Unpark();
+}
+
+std::uint32_t& Jit::Tpidrro() {
+    return impl->Tpidrro();
+}
+
+std::uint32_t& Jit::Tpidrrw() {
+    return impl->Tpidrrw();
+}
 
 Jit::~Jit() = default;
 

@@ -5,6 +5,8 @@
 
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 
+#include <cstdlib>
+
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/abi.h"
@@ -35,6 +37,27 @@ void FpsrManager::Load() {
     code.MSR(oaknut::SystemReg::FPSR, XZR);
 
     fpsr_loaded = true;
+}
+
+bool FpsrManager::LazyOn() {
+    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_FPLAZY"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+void FpsrManager::EnterStandard() {
+    if (standard_active)
+        return;
+    code.MOV(Wscratch0, standard_fpcr);
+    code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+    standard_active = true;
+}
+
+void FpsrManager::LeaveStandard() {
+    if (!standard_active)
+        return;
+    code.MOV(Wscratch0, guest_fpcr);
+    code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+    standard_active = false;
 }
 
 void FpsrManager::GetFpsr(oaknut::WReg dest) {

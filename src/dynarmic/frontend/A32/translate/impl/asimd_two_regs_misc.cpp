@@ -498,10 +498,8 @@ bool TranslatorVisitor::asimd_VTRN(bool D, size_t sz, size_t Vd, bool Q, bool M,
     const auto d = ToVector(Q, Vd, D);
     const auto m = ToVector(Q, Vm, M);
 
-    if (d == m) {
-        return UnpredictableInstruction();
-    }
-
+    // d == m is UNPREDICTABLE; Cortex-A8 runs it (iOS 4.0 CoreGraphics: vzip.8 q11, q11). Compute as if distinct,
+    // the m result written last.
     const auto reg_d = ir.GetVector(d);
     const auto reg_m = ir.GetVector(m);
     const auto result_d = ir.VectorTranspose(esize, reg_d, reg_m, false);
@@ -525,10 +523,8 @@ bool TranslatorVisitor::asimd_VUZP(bool D, size_t sz, size_t Vd, bool Q, bool M,
     const auto d = ToVector(Q, Vd, D);
     const auto m = ToVector(Q, Vm, M);
 
-    if (d == m) {
-        return UnpredictableInstruction();
-    }
-
+    // d == m is UNPREDICTABLE; Cortex-A8 runs it (iOS 4.0 CoreGraphics: vzip.8 q11, q11). Compute as if distinct,
+    // the m result written last.
     const auto reg_d = ir.GetVector(d);
     const auto reg_m = ir.GetVector(m);
     auto result_d = Q ? ir.VectorDeinterleaveEven(esize, reg_d, reg_m) : ir.VectorDeinterleaveEvenLower(esize, reg_d, reg_m);
@@ -552,10 +548,8 @@ bool TranslatorVisitor::asimd_VZIP(bool D, size_t sz, size_t Vd, bool Q, bool M,
     const auto d = ToVector(Q, Vd, D);
     const auto m = ToVector(Q, Vm, M);
 
-    if (d == m) {
-        return UnpredictableInstruction();
-    }
-
+    // d == m is UNPREDICTABLE; Cortex-A8 runs it (iOS 4.0 CoreGraphics: vzip.8 q11, q11). Compute as if distinct,
+    // the m result written last.
     const auto reg_d = ir.GetVector(d);
     const auto reg_m = ir.GetVector(m);
 

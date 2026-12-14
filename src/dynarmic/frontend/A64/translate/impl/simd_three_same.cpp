@@ -826,6 +826,32 @@ bool TranslatorVisitor::CMTST_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return true;
 }
 
+// SQRSHL / UQRSHL (Purplish): a lane whose shift (signed low byte of the Vm element) is negative is a
+// rounding right shift, which cannot saturate (SRSHL / URSHL); otherwise rounding has no effect and it is
+// the saturating left shift (SQSHL / UQSHL, which also sets QC).
+static IR::U128 RoundingSaturatingShiftLeft(IREmitter& ir, size_t esize, const IR::U128& a, const IR::U128& b, bool is_signed) {
+    const IR::U128 neg = ir.VectorArithmeticShiftRight(esize, ir.VectorLogicalShiftLeft(esize, b, static_cast<u8>(esize - 8)), static_cast<u8>(esize - 1));
+    const IR::U128 rnd = is_signed ? ir.VectorRoundingShiftLeftSigned(esize, a, b) : ir.VectorRoundingShiftLeftUnsigned(esize, a, b);
+    const IR::U128 sat = is_signed ? ir.VectorSignedSaturatedShiftLeft(esize, a, b) : ir.VectorUnsignedSaturatedShiftLeft(esize, a, b);
+    return ir.VectorOr(ir.VectorAnd(rnd, neg), ir.VectorAndNot(sat, neg));
+}
+
+bool TranslatorVisitor::SQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b11 && !Q) return ReservedValue();
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, RoundingSaturatingShiftLeft(ir, esize, V(datasize, Vn), V(datasize, Vm), true));
+    return true;
+}
+
+bool TranslatorVisitor::UQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b11 && !Q) return ReservedValue();
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t datasize = Q ? 128 : 64;
+    V(datasize, Vd, RoundingSaturatingShiftLeft(ir, esize, V(datasize, Vn), V(datasize, Vm), false));
+    return true;
+}
+
 bool TranslatorVisitor::SQSHL_reg_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return SaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Signed);
 }

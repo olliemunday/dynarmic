@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
 #include <mcl/bit_cast.hpp>
 #include <mcl/mp/metavalue/lift_value.hpp>
 #include <mcl/mp/typelist/cartesian_product.hpp>
@@ -48,6 +49,14 @@ using VectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T>>
 
 template<typename EmitFn>
 static void MaybeStandardFPSCRValue(oaknut::CodeGenerator& code, EmitContext& ctx, bool fpcr_controlled, EmitFn emit) {
+    if (FpsrManager::LazyOn()) {
+        if (ctx.fpsr.StayAllowed() && ctx.FPCR(fpcr_controlled) != ctx.FPCR()) {
+            ctx.fpsr.EnterStandard();  // stays on; EmitArm64 / PrepareForCall switch back when needed
+            emit();
+            return;
+        }
+        ctx.fpsr.LeaveStandard();  // other ops: upstream switch-and-restore below, from the guest FPCR
+    }
     if (ctx.FPCR(fpcr_controlled) != ctx.FPCR()) {
         code.MOV(Wscratch0, ctx.FPCR(fpcr_controlled).Value());
         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
@@ -268,6 +277,7 @@ static void EmitTwoOpFallbackWithoutRegAlloc(oaknut::CodeGenerator& code, EmitCo
 
     ABI_PushRegisters(code, ABI_CALLER_SAVE & ~(1ull << Qresult.index()), stack_size);
 
+    ctx.ebi.pcache_ok = false;  // Purplish: absolute host function address in the code
     code.MOV(Xscratch0, mcl::bit_cast<u64>(fn));
     code.ADD(X0, SP, 0 * 16);
     code.ADD(X1, SP, 1 * 16);

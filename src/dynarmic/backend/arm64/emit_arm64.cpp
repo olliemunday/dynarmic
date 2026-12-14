@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
 #include "dynarmic/backend/arm64/emit_arm64.h"
 
 #include <oaknut/oaknut.hpp>
@@ -191,6 +192,83 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t 
     }
 }
 
+// Purplish (FpsrManager lazy standard FPCR): ops that may run while the host FPCR holds the ASIMD standard value
+// instead of the guest's. Either they go through MaybeStandardFPSCRValue (which picks the FPCR they need), or
+// they never read FPCR and make no host call except through RegAlloc::PrepareForCall or the memory slow paths,
+// which both switch back. Anything not listed returns to the guest FPCR first.
+static bool IsStandardHelperOp(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::FPVectorAdd32:
+    case IR::Opcode::FPVectorAdd64:
+    case IR::Opcode::FPVectorSub32:
+    case IR::Opcode::FPVectorSub64:
+    case IR::Opcode::FPVectorMul32:
+    case IR::Opcode::FPVectorMul64:
+    case IR::Opcode::FPVectorMulAdd32:
+    case IR::Opcode::FPVectorMulAdd64:
+        return FpsrManager::LazyOn();  // each emits one FP instruction inside MaybeStandardFPSCRValue, nothing after
+    default:
+        return false;
+    }
+}
+
+static bool KeepsStandardFpcr(IR::Opcode op) {
+    if (IsStandardHelperOp(op)) {
+        return true;
+    }
+    switch (op) {
+    case IR::Opcode::Void:
+    case IR::Opcode::Identity:
+    case IR::Opcode::A32GetRegister:
+    case IR::Opcode::A32SetRegister:
+    case IR::Opcode::A32GetExtendedRegister32:
+    case IR::Opcode::A32GetExtendedRegister64:
+    case IR::Opcode::A32SetExtendedRegister32:
+    case IR::Opcode::A32SetExtendedRegister64:
+    case IR::Opcode::A32GetVector:
+    case IR::Opcode::A32SetVector:
+    case IR::Opcode::A32ReadMemory8:
+    case IR::Opcode::A32ReadMemory16:
+    case IR::Opcode::A32ReadMemory32:
+    case IR::Opcode::A32ReadMemory64:
+    case IR::Opcode::A32WriteMemory8:
+    case IR::Opcode::A32WriteMemory16:
+    case IR::Opcode::A32WriteMemory32:
+    case IR::Opcode::A32WriteMemory64:
+    case IR::Opcode::Pack2x32To1x64:
+    case IR::Opcode::LeastSignificantWord:
+    case IR::Opcode::MostSignificantWord:
+    case IR::Opcode::Add32:
+    case IR::Opcode::Add64:
+    case IR::Opcode::Sub32:
+    case IR::Opcode::Sub64:
+    case IR::Opcode::And32:
+    case IR::Opcode::And64:
+    case IR::Opcode::Or32:
+    case IR::Opcode::Or64:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::Eor64:
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftLeft64:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::LogicalShiftRight64:
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::VectorZeroUpper:
+    case IR::Opcode::VectorOr:
+    case IR::Opcode::VectorAnd:
+    case IR::Opcode::VectorEor:
+    case IR::Opcode::VectorBroadcastElement32:
+    case IR::Opcode::VectorBroadcastElementLower32:
+    case IR::Opcode::VectorGetElement32:
+    case IR::Opcode::VectorGetElement64:
+    case IR::Opcode::VectorSetElement32:
+    case IR::Opcode::VectorSetElement64:
+        return FpsrManager::LazyOn();
+    default:
+        return false;
+    }
+}
+
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -201,6 +279,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
     RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+    fpsr_manager.SetFpcr(ctx.FPCR().Value(), ctx.FPCR(false).Value());
 
     ebi.entry_point = code.xptr<CodePtr>();
 
@@ -217,8 +296,29 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
         code.l(pass);
     }
 
+    // Purplish: slow paths (deferred_emits) are reached by B.cond / CBZ / CBNZ, +-1 MB. A huge guest block (Minecraft PE
+    // world generation: well over 1 MB of host code) put them out of range: OaknutException at the label, whole app
+    // aborts. Every 128 KB of main code, branch over and emit the pending ones there. Smaller blocks are unchanged.
+    CodePtr deferred_base = code.xptr<CodePtr>();
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
+
+        if (!ctx.deferred_emits.empty() && code.xptr<CodePtr>() - deferred_base > 128 * 1024) {
+            oaknut::Label skip;
+            fpsr_manager.LeaveStandard();  // deferred code may change the manager's state; start the flush from guest FPCR
+            code.B(skip);
+            for (const auto& deferred_emit : ctx.deferred_emits) {
+                deferred_emit();
+            }
+            ctx.deferred_emits.clear();
+            code.l(skip);
+            deferred_base = code.xptr<CodePtr>();
+        }
+
+        if (fpsr_manager.StandardActive() && !KeepsStandardFpcr(inst->GetOpcode())) {
+            fpsr_manager.LeaveStandard();
+        }
+        fpsr_manager.SetStayAllowed(IsStandardHelperOp(inst->GetOpcode()));
 
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)                    \
@@ -250,6 +350,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
         }
     }
 
+    fpsr_manager.LeaveStandard();  // linked blocks and the dispatcher expect the guest FPCR
     fpsr_manager.Spill();
 
     reg_alloc.AssertNoMoreUses();
@@ -273,7 +374,25 @@ void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget li
 }
 
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+    if (type == BlockRelocationType::MoveToScratch1) {
+        // Purplish: LDR Xscratch1, [pc+8]; B over; .quad target, the literal 8-byte aligned. Relinking
+        // stores the literal (one single-copy-atomic data write). The ADRP+ADD form was rewritten as two
+        // instructions while other threads of a shared code space ran the block: a torn pair put a wild
+        // host address in the RSB -> SIGILL / garbage execution.
+        if (code.xptr<std::uintptr_t>() & 7) {
+            code.NOP();
+        }
+        ctx.ebi.block_relocations.emplace_back(BlockRelocation{descriptor, static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
+        oaknut::Label lit, over;
+        code.LDR(Xscratch1, lit);
+        code.B(over);
+        code.l(lit);
+        code.dw(0);
+        code.dw(0);
+        code.l(over);
+        return;
+    }
+    ctx.ebi.block_relocations.emplace_back(BlockRelocation{descriptor, static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
     switch (type) {
     case BlockRelocationType::Branch:
         code.NOP();

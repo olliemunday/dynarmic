@@ -98,6 +98,14 @@ bool TranslatorVisitor::v8_VST_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
     const bool register_index = m != Reg::R15 && m != Reg::R13;
 
     IR::U32 address = ir.GetRegister(n);
+    if (nelem == 1 && !ir.current_location.EFlag()) {
+        // Purplish: VST1 stores whole D registers in order (little-endian, E clear), so one 64-bit store per register
+        // writes the same bytes as the per-element loop. A store that crosses a page still goes to the callbacks.
+        for (size_t r = 0; r < regs; r++) {
+            ir.WriteMemory64(address, ir.GetExtendedRegister(d + r), IR::AccType::NORMAL);
+            address = ir.Add(address, ir.Imm32(8));
+        }
+    } else
     for (size_t r = 0; r < regs; r++) {
         for (size_t e = 0; e < elements; e++) {
             for (size_t i = 0; i < nelem; i++) {
@@ -146,6 +154,15 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
     const bool wback = m != Reg::R15;
     const bool register_index = m != Reg::R15 && m != Reg::R13;
 
+    IR::U32 address = ir.GetRegister(n);
+    if (nelem == 1 && !ir.current_location.EFlag()) {
+        // Purplish: VLD1 fills whole D registers in order (little-endian, E clear), so one 64-bit load per register
+        // reads the same bytes as the per-element loop. A load that crosses a page still goes to the callbacks.
+        for (size_t r = 0; r < regs; r++) {
+            ir.SetExtendedRegister(d + r, ir.ReadMemory64(address, IR::AccType::NORMAL));
+            address = ir.Add(address, ir.Imm32(8));
+        }
+    } else {
     for (size_t r = 0; r < regs; r++) {
         for (size_t i = 0; i < nelem; i++) {
             const ExtReg ext_reg = d + i * inc + r;
@@ -153,7 +170,6 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
         }
     }
 
-    IR::U32 address = ir.GetRegister(n);
     for (size_t r = 0; r < regs; r++) {
         for (size_t e = 0; e < elements; e++) {
             for (size_t i = 0; i < nelem; i++) {
@@ -166,6 +182,8 @@ bool TranslatorVisitor::v8_VLD_multiple(bool D, Reg n, size_t Vd, Imm<4> type, s
                 address = ir.Add(address, ir.Imm32(static_cast<u32>(ebytes)));
             }
         }
+    }
+
     }
 
     if (wback) {

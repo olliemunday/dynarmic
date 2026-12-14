@@ -9,6 +9,7 @@
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
+#include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
@@ -78,7 +79,7 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const 
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr) -> T {
-        return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
+        return conf.global_monitor->ReadAndMark<T>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr, [&]() -> T {
             return (conf.callbacks->*callback)(vaddr);
         });
     };
@@ -133,7 +134,7 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value) -> u32 {
-        return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
+        return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id_fn ? conf.processor_id_fn() : conf.processor_id, vaddr,
                                                             [&](T expected) -> bool {
                                                                 return (conf.callbacks->*callback)(vaddr, value, expected);
                                                             })
@@ -158,7 +159,13 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
 A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
         : AddressSpace(conf.code_cache_size)
         , conf(conf) {
+    role32 = 3;  // Purplish pcache (pcache.h): A32 spaces may record / install cached blocks
     EmitPrelude();
+    RegisterSpace();
+}
+
+A32AddressSpace::~A32AddressSpace() {
+    UnregisterSpace();
 }
 
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
@@ -182,7 +189,120 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
 }
 
 void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges) {
+    auto* const hook = dynarmic_perf_hook;
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
+    if (hook) {
+        unsigned long long wait_ns;
+        const auto a = PerfLock(space_lock, wait_ns, 2);
+        if (wait_ns) {
+            hook(5, wait_ns, a, 0);
+        }
+    } else {
+        space_lock.lock();
+    }
     InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+}
+
+void A32AddressSpace::EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_run_code) {
+    using namespace oaknut::util;
+
+    pi.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+    pi.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+    pi.read_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+    pi.read_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+    pi.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+    pi.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+    pi.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+    pi.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+    pi.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead8, u8>(code, conf);
+    pi.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
+    pi.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
+    pi.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead64, u64>(code, conf);
+    pi.write_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+    pi.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+    pi.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+    pi.write_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+    pi.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+    pi.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+    pi.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+    pi.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+    pi.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+    pi.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+    pi.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+    pi.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
+    pi.call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
+    pi.exception_raised = EmitCallTrampoline<&A32::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
+    pi.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
+    pi.add_ticks = EmitCallTrampoline<&A32::UserCallbacks::AddTicks>(code, conf.callbacks);
+    pi.get_ticks_remaining = EmitCallTrampoline<&A32::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
+
+    pi.return_to_dispatcher = code.xptr<void*>();
+    {
+        oaknut::Label l_this, l_addr;
+
+        code.LDAR(Wscratch0, Xhalt);
+        code.CBNZ(Wscratch0, return_from_run_code);
+
+        if (conf.enable_cycle_counting) {
+            code.CMP(Xticks, 0);
+            code.B(LE, return_from_run_code);
+        }
+
+        // Inline lookup-cache probe; key = A32JitState::GetLocationDescriptor() (regs[15] | upper << 32).
+        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+        EmitLookupProbe(code, offsetof(A32JitState, lookup_cache));
+
+        code.LDR(X0, l_this);
+        code.MOV(X1, Xstate);
+        code.LDR(Xscratch0, l_addr);
+        code.BLR(Xscratch0);
+        code.BR(X0);
+
+        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+            return self.Resolve(context.GetLocationDescriptor(), &context.lookup_cache);
+        };
+
+        code.align(8);
+        code.l(l_this);
+        code.dx(mcl::bit_cast<u64>(this));
+        code.l(l_addr);
+        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+    }
+
+    pi.return_from_run_code = code.xptr<void*>();
+    {
+        code.l(return_from_run_code);
+
+        if (conf.enable_cycle_counting) {
+            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
+            code.SUB(X1, X1, Xticks);
+            code.BL(pi.add_ticks);
+        }
+
+        code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
+        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+
+        oaknut::Label exit_hr_loop;
+        code.l(exit_hr_loop);
+        code.LDAXR(W0, Xhalt);
+        code.STLXR(Wscratch0, WZR, Xhalt);
+        code.CBNZ(Wscratch0, exit_hr_loop);
+
+        ABI_PopRegisters(code, ABI_CALLEE_SAVE | (1 << 30), sizeof(StackLayout));
+        code.RET();
+    }
+
+}
+
+void A32AddressSpace::EmitChunkHelpers(PreludeInfo& pi) {
+    // Copy of the helpers for a growth chunk (position-independent: each trampoline loads its own
+    // literals; return_from_run_code only uses the StackLayout pushed by run_code). run_code and
+    // step_code are entered from the host by absolute pointer, so chunk 0's are used.
+    oaknut::Label return_from_run_code;
+    EmitHelpers(pi, return_from_run_code);
+    pi.run_code = prelude_info.run_code;
+    pi.step_code = prelude_info.step_code;
 }
 
 void A32AddressSpace::EmitPrelude() {
@@ -190,37 +310,9 @@ void A32AddressSpace::EmitPrelude() {
 
     UnprotectCodeMemory();
 
-    prelude_info.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
-    prelude_info.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
-    prelude_info.read_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
-    prelude_info.read_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
-    prelude_info.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
-    prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
-    prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
-    prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
-    prelude_info.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead8, u8>(code, conf);
-    prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
-    prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
-    prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead64, u64>(code, conf);
-    prelude_info.write_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
-    prelude_info.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
-    prelude_info.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
-    prelude_info.write_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
-    prelude_info.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
-    prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
-    prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
-    prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
-    prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
-    prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
-    prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
-    prelude_info.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
-    prelude_info.call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
-    prelude_info.exception_raised = EmitCallTrampoline<&A32::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
-    prelude_info.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
-    prelude_info.add_ticks = EmitCallTrampoline<&A32::UserCallbacks::AddTicks>(code, conf.callbacks);
-    prelude_info.get_ticks_remaining = EmitCallTrampoline<&A32::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
-
     oaknut::Label return_from_run_code, l_return_to_dispatcher;
+
+    EmitHelpers(prelude_info, return_from_run_code);
 
     prelude_info.run_code = code.xptr<PreludeInfo::RunCodeFuncType>();
     {
@@ -229,8 +321,10 @@ void A32AddressSpace::EmitPrelude() {
         code.MOV(X19, X0);
         code.MOV(Xstate, X1);
         code.MOV(Xhalt, X2);
+        code.MOV(Xscratch0, SP);  // StackLayout of this run, for AddressSpace pool reclaim (RSB scrub)
+        code.STR(Xscratch0, Xstate, offsetof(A32JitState, run_sp));
         if (conf.page_table) {
-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
+            code.LDR(Xpagetable, Xstate, static_cast<u32>(offsetof(A32JitState, page_table)));
         }
         if (conf.fastmem_pointer) {
             code.MOV(Xfastmem, *conf.fastmem_pointer);
@@ -268,8 +362,10 @@ void A32AddressSpace::EmitPrelude() {
         code.MOV(X19, X0);
         code.MOV(Xstate, X1);
         code.MOV(Xhalt, X2);
+        code.MOV(Xscratch0, SP);  // StackLayout of this run, for AddressSpace pool reclaim (RSB scrub)
+        code.STR(Xscratch0, Xstate, offsetof(A32JitState, run_sp));
         if (conf.page_table) {
-            code.MOV(Xpagetable, mcl::bit_cast<u64>(conf.page_table));
+            code.LDR(Xpagetable, Xstate, static_cast<u32>(offsetof(A32JitState, page_table)));
         }
         if (conf.fastmem_pointer) {
             code.MOV(Xfastmem, *conf.fastmem_pointer);
@@ -304,65 +400,15 @@ void A32AddressSpace::EmitPrelude() {
         code.BR(X19);
     }
 
-    prelude_info.return_to_dispatcher = code.xptr<void*>();
-    {
-        oaknut::Label l_this, l_addr;
-
-        code.LDAR(Wscratch0, Xhalt);
-        code.CBNZ(Wscratch0, return_from_run_code);
-
-        if (conf.enable_cycle_counting) {
-            code.CMP(Xticks, 0);
-            code.B(LE, return_from_run_code);
-        }
-
-        code.LDR(X0, l_this);
-        code.MOV(X1, Xstate);
-        code.LDR(Xscratch0, l_addr);
-        code.BLR(Xscratch0);
-        code.BR(X0);
-
-        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
-        };
-
-        code.align(8);
-        code.l(l_this);
-        code.dx(mcl::bit_cast<u64>(this));
-        code.l(l_addr);
-        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
-    }
-
-    prelude_info.return_from_run_code = code.xptr<void*>();
-    {
-        code.l(return_from_run_code);
-
-        if (conf.enable_cycle_counting) {
-            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
-            code.SUB(X1, X1, Xticks);
-            code.BL(prelude_info.add_ticks);
-        }
-
-        code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
-
-        oaknut::Label exit_hr_loop;
-        code.l(exit_hr_loop);
-        code.LDAXR(W0, Xhalt);
-        code.STLXR(Wscratch0, WZR, Xhalt);
-        code.CBNZ(Wscratch0, exit_hr_loop);
-
-        ABI_PopRegisters(code, ABI_CALLEE_SAVE | (1 << 30), sizeof(StackLayout));
-        code.RET();
-    }
-
     code.align(8);
     code.l(l_return_to_dispatcher);
     code.dx(mcl::bit_cast<u64>(prelude_info.return_to_dispatcher));
 
     prelude_info.end_of_prelude = code.offset();
 
-    mem.invalidate_all();
+    // Only the prelude has been written; every block emitted later invalidates its own range.
+    // (invalidate_all flushed the whole 128 MB cache on each new Jit: ~5 ms per guest thread.)
+    mem.invalidate(mem.ptr(), static_cast<size_t>(prelude_info.end_of_prelude));
     ProtectCodeMemory();
 }
 
@@ -412,6 +458,51 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
 
         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
     };
+}
+
+// Purplish pcache: FNV-1a over the aligned guest words covering [pc, end] (Thumb: halfword PCs), the descriptor and
+// the parts of this space's config that change emitted code. The cache file is tied to the host build only, so a
+// file recorded under another config (IOSUSER_PT, IOSUSER_STATS, ...) misses instead of installing foreign code.
+// Seeded apart from A64AddressSpace::GuestHash, so A32 and A64 records never match each other. Only the code words
+// are hashed: valid while IsReadOnlyMemory stays false (A32ConstantMemoryReads would fold data from outside them).
+u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
+    const u32 pc = A32::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
+    const u32 end = A32::LocationDescriptor{IR::LocationDescriptor{end_desc}}.PC();
+    if (end < pc || end - pc > (1u << 16)) {
+        return 0;
+    }
+    u64 h = 0xcbf29ce484222325ull ^ 0xa32a32a32a32a32aull;
+    const auto mix = [&h](u64 v) { h = (h ^ v) * 0x100000001b3ull; };
+    mix(desc);
+    mix(static_cast<u64>(conf.arch_version));
+    mix(static_cast<u64>(GetEmitConfig().optimizations));
+    mix((conf.page_table ? 1u : 0u) | (conf.absolute_offset_page_table ? 2u : 0u) | (conf.fastmem_pointer ? 4u : 0u) |
+        (conf.recompile_on_fastmem_failure ? 8u : 0u) | (conf.only_detect_misalignment_via_page_table_on_page_boundary ? 16u : 0u) |
+        (conf.enable_cycle_counting ? 32u : 0u) | (conf.check_halt_on_memory_access ? 64u : 0u) |
+        (conf.define_unpredictable_behaviour ? 128u : 0u) | (conf.hook_hint_instructions ? 256u : 0u) |
+        (conf.hook_isb ? 512u : 0u) | (conf.wall_clock_cntpct ? 1024u : 0u) | (conf.always_little_endian ? 2048u : 0u) |
+        (conf.fastmem_exclusive_access ? 4096u : 0u) | (conf.very_verbose_debugging_output ? 8192u : 0u));
+    mix(FpsrManager::LazyOn() ? 0x46504c415a59ull : 0);  // Purplish: lazy standard FPCR / FPSR changes emitted code
+    mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
+    for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
+        const auto w = conf.callbacks->MemoryReadCode(a);
+        if (!w) {
+            if (a + 4 <= end) {
+                return 0;
+            }
+            mix(0x1'0000'0000ull);
+        } else {
+            mix(*w);
+        }
+    }
+    return h | 1;  // never 0
+}
+
+void A32AddressSpace::RegisterCachedBlock(u64 desc, u64 end_desc) {
+    const A32::LocationDescriptor descriptor{IR::LocationDescriptor{desc}};
+    const A32::LocationDescriptor end_location{IR::LocationDescriptor{end_desc}};
+    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
+    block_ranges.AddRange(range, descriptor);
 }
 
 void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {

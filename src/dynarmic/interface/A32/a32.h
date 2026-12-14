@@ -22,6 +22,35 @@ public:
     explicit Jit(UserConfig conf);
     ~Jit();
 
+    /// Code cache + block tables that several Jits (threads of one task) can share.
+    /// The shared UserConfig's callbacks/coprocessors/processor_id_fn must be thread-agnostic.
+    struct SharedSpace;
+    explicit Jit(UserConfig conf, std::shared_ptr<SharedSpace> shared);
+    std::shared_ptr<SharedSpace> GetSharedSpace();
+
+    /// cp15 TPIDRURO / TPIDRURW of this Jit (stored in its state; coprocessor pointer actions 1 and 2).
+    std::uint32_t& Tpidrro();
+    std::uint32_t& Tpidrrw();
+
+    /// Per-Jit guest page table pointer (page-table mode); overrides UserConfig::page_table at runtime.
+    void SetPageTable(void* pt);
+
+    /// {code bytes used, block count} of this Jit's (possibly shared) space.
+    std::pair<size_t, size_t> CodeStats();
+
+    /// Pre-size this Jit's space's block tables for about `blocks` blocks (no rehash peaks while it fills).
+    void ReserveBlockTables(size_t blocks);
+
+    /// Translate PCs in [lo, hi) into `sc` (a space shared by all tasks; its code must be identical in every task).
+    void SetSharedCodeRange(std::shared_ptr<SharedSpace> sc, std::uint32_t lo, std::uint32_t hi, std::uint32_t lo2 = 0, std::uint32_t hi2 = 0);
+
+    /// Code pool pressure: call from a callback (e.g. CallSVC) made by code of the shared space set with
+    /// SetSharedCodeRange, around host work that may block. While parked, this Jit's private space can
+    /// be emptied by a reclaim (no return address into it on the host stack); Unpark waits for a running
+    /// reclaim and, if one happened, scrubs the return stack buffer. Must be paired, on the same thread.
+    void ParkInSharedCode();
+    void UnparkFromSharedCode();
+
     /**
      * Runs the emulated CPU.
      * Cannot be recursively called.

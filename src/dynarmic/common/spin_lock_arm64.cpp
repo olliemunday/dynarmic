@@ -50,11 +50,18 @@ struct SpinLockImpl {
 };
 
 std::once_flag flag;
-SpinLockImpl impl;
+// Built on first use, not by a static initializer: with OAKNUT_DUAL_MAP the CodeBlock comes from the
+// host's JIT pool, whose setup must not run (or throw) during image init.
+SpinLockImpl* impl;
+
+void InitializeImpl() {
+    impl = new SpinLockImpl();
+    impl->Initialize();
+}
 
 SpinLockImpl::SpinLockImpl()
         : mem{4096}
-        , code{mem.ptr(), mem.ptr()} {}
+        , code{mem.wptr(), mem.ptr()} {}
 
 void SpinLockImpl::Initialize() {
     mem.unprotect();
@@ -74,13 +81,13 @@ void SpinLockImpl::Initialize() {
 }  // namespace
 
 void SpinLock::Lock() {
-    std::call_once(flag, &SpinLockImpl::Initialize, impl);
-    impl.lock(&storage);
+    std::call_once(flag, InitializeImpl);
+    impl->lock(&storage);
 }
 
 void SpinLock::Unlock() {
-    std::call_once(flag, &SpinLockImpl::Initialize, impl);
-    impl.unlock(&storage);
+    std::call_once(flag, InitializeImpl);
+    impl->unlock(&storage);
 }
 
 }  // namespace Dynarmic

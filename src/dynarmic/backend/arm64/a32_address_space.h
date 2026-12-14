@@ -16,6 +16,7 @@ struct EmittedBlockInfo;
 class A32AddressSpace final : public AddressSpace {
 public:
     explicit A32AddressSpace(const A32::UserConfig& conf);
+    ~A32AddressSpace() override;
 
     IR::Block GenerateIR(IR::LocationDescriptor) const override;
 
@@ -25,8 +26,13 @@ protected:
     friend class A32Core;
 
     void EmitPrelude();
+    void EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_run_code);
+    void EmitChunkHelpers(PreludeInfo& pi) override;
     EmitConfig GetEmitConfig() override;
     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+    void OnReclaim() override { block_ranges.ClearCache(); }
+    u64 GuestHash(u64 desc, u64 end_desc) override;
+    void RegisterCachedBlock(u64 desc, u64 end_desc) override;
 
     const A32::UserConfig conf;
     BlockRangeInformation<u32> block_ranges;

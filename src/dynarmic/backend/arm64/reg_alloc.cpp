@@ -145,6 +145,7 @@ bool RegAlloc::WasValueDefined(IR::Inst* inst) const {
 }
 
 void RegAlloc::PrepareForCall(std::optional<Argument::copyable_reference> arg0, std::optional<Argument::copyable_reference> arg1, std::optional<Argument::copyable_reference> arg2, std::optional<Argument::copyable_reference> arg3) {
+    fpsr_manager.LeaveStandard();  // host code runs with the guest FPCR, as upstream
     fpsr_manager.Spill();
     SpillFlags();
 

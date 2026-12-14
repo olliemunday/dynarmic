@@ -123,6 +123,8 @@ struct UserConfig {
     UserCallbacks* callbacks;
 
     size_t processor_id = 0;
+    /// If set, called by exclusive-access trampolines instead of using processor_id (code cache shared by several Jits).
+    size_t (*processor_id_fn)() = nullptr;
     ExclusiveMonitor* global_monitor = nullptr;
 
     /// Select the architecture version to use.

@@ -64,7 +64,21 @@ AddressSpace::AddressSpace(size_t code_cache_size)
     reserved_bytes = code_cache_size;
 }
 
-AddressSpace::~AddressSpace() = default;
+AddressSpace::~AddressSpace() {
+    delete[] hooked_pages.load(std::memory_order_relaxed);
+}
+
+bool AddressSpace::SpansIntoHooked(u32 pc, u32 end_pc) const {
+    if (!AnyHookedPages() || end_pc <= pc) {
+        return false;
+    }
+    for (u32 page = (pc >> 12) + 1; page <= ((end_pc - 1) >> 12); ++page) {
+        if (PageHooked(page)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 namespace {
 bool JitStatsOn() {
@@ -306,7 +320,8 @@ void AddressSpace::BumpLookupGen() {
 CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** cache) {
     AddressSpace* priv = tls_private ? tls_private : this;
     const u32 pc = static_cast<u32>(descriptor.Value());
-    AddressSpace* target = (priv->sc_space && priv->InSharedRange(pc)) ? priv->sc_space : priv;
+    // Purplish: a shared-cache page this task stored into (TaskPagePrivate) is translated in its own space.
+    AddressSpace* target = (priv->sc_space && priv->InSharedRange(pc) && !priv->TaskPagePrivate(pc)) ? priv->sc_space : priv;
     const bool counting = dynarmic_perf_hook != nullptr;
     LookupCache::Entry* slot = nullptr;
     const u64 key = descriptor.Value();
@@ -329,7 +344,14 @@ CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** c
         if (++tls_lookups.n >= 1024) FlushLookupCounts(1024);
     }
     u64 gen = 0;
-    if (CodePtr p = target->GetOrEmit(descriptor, &gen)) {
+    CodePtr p = target->GetOrEmit(descriptor, &gen);
+    if (!p && target != priv && priv->TaskPagePrivate(pc)) {
+        // The page went private for this task while this lookup was on its way into the shared space
+        // (GetOrEmit refused to translate it there): translate it here instead.
+        target = priv;
+        p = target->GetOrEmit(descriptor, &gen);
+    }
+    if (p) {
         if (slot) {
             // Counting: keep the inline probe missing so every lookup reaches here and hits are counted.
             *slot = LookupCache::Entry{key, p, gen, counting ? &LookupCache::kNever : &target->lookup_gen};
@@ -418,6 +440,14 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out)
             hook(1, wait_ns, wait_a, 0);
         }
         return block_entry;
+    }
+    if (AnyHookedPages() && tls_private && tls_private != this && tls_private->sc_space == this &&
+        tls_private->TaskPagePrivate(static_cast<u32>(descriptor.Value()))) {
+        // Purplish: the requesting task made this page private after choosing this space (its store into the
+        // page may land while we translate): never translate its patched code into the cross-task space.
+        // Resolve retries in the task's own space. (MarkHookedPage takes space_mutex after the task's page bit
+        // is set and before the store, so a translation that got the lock first read the unpatched code.)
+        return nullptr;
     }
     // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
     // RX before it returns to JIT code.
@@ -900,6 +930,9 @@ CodePtr AddressSpace::InstallCached(IR::LocationDescriptor descriptor) {
     if (!b || (b->code_size & 3) || b->align >= 16 || (b->align & 3)) {
         return nullptr;
     }
+    if (SpansIntoHooked(static_cast<u32>(descriptor.Value()), static_cast<u32>(b->end_desc))) {
+        return nullptr;  // Purplish: runs on into a hooked page (shared space): translate it fresh, cut at the page
+    }
     const size_t need = b->code_size + 64;
     if (GetRemainingSize() < need) {
 #ifdef OAKNUT_DUAL_MAP
@@ -1081,12 +1114,14 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
             link_sites.push_back(LinkSite{site, ref->second, type});
             ref.value() = static_cast<u32>(link_sites.size() - 1);
         }
-        CodePtr target_ptr = Get(target_descriptor);
+        // Purplish: never a direct link into a hooked page (shared space): a task that patched it must reach it
+        // through Resolve (its own translation), so these sites stay on the dispatcher path.
+        CodePtr target_ptr = LinkAllowed(target_descriptor) ? Get(target_descriptor) : nullptr;
         static const bool xlink = [] { const char* e = std::getenv("IOSUSER_JIT_XLINK"); return e && std::atoi(e) != 0; }();
         if (!target_ptr && sc_space && xlink) {
             // Direct link into the cross-task shared space (translated now if needed; never invalidated).
             const u32 pc = static_cast<u32>(target_descriptor.Value());
-            if (InSharedRange(pc)) {
+            if (InSharedRange(pc) && !TaskPagePrivate(pc)) {  // a page this task patched: its own translation
                 CodePtr t = sc_space->GetOrEmit(target_descriptor);
                 const auto d = t ? Distance(block_info.entry_point, t) : kBranchReach;
                 if (t && d > -kBranchReach && d < kBranchReach) {
@@ -1136,6 +1171,9 @@ void AddressSpace::LinkBlockLink(const CodePtr site, const CodePtr target_ptr, c
 }
 
 void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
+    if (target_ptr && !LinkAllowed(target_descriptor)) {
+        return;  // Purplish: a hooked page (shared space): its sites stay unlinked (MarkHookedPage unlinked them)
+    }
     const auto ref = block_references.find(target_descriptor);
     if (ref == block_references.end()) {
         return;

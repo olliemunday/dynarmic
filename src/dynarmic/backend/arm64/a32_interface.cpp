@@ -20,6 +20,10 @@
 #include "dynarmic/interface/A32/a32.h"
 
 #include <cstdlib>
+static bool SharedXlink() {
+    static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_XLINK"); return e && std::atoi(e) != 0; }();
+    return on;
+}
 static bool LookupFlushOnRange() {
     static const bool on = [] { const char* e = std::getenv("IOSUSER_JIT_LOOKUP_FLUSH"); return e && std::atoi(e) != 0; }();
     return on;
@@ -77,7 +81,9 @@ struct Jit::Impl final {
 
     void Unpark() {
         current_address_space.EnterActive();
-        if (current_address_space.reclaim_gen.load(std::memory_order_seq_cst) == parked_gen || !current_state.run_sp) {
+        // Also scrub when a page of this task went private meanwhile (FlushSharedLookups): the RSB may hold
+        // shared translations of it, and the shared code this thread returns into can pop them before halting.
+        if ((current_address_space.reclaim_gen.load(std::memory_order_seq_cst) == parked_gen && !flush_lookups.load(std::memory_order_acquire)) || !current_state.run_sp) {
             return;
         }
         // The space was emptied while this thread was parked: its RSB (in the live run_code frame) may
@@ -106,6 +112,23 @@ struct Jit::Impl final {
         current_address_space.sc_hi = hi;
         current_address_space.sc_lo2 = lo2;
         current_address_space.sc_hi2 = hi2;
+    }
+
+    void SetPrivateSharedPages(const std::atomic<std::atomic<u64>*>* bits, u32 lo, u32 npages) {
+        current_address_space.SetTaskPages(bits, lo, npages);
+    }
+
+    void MarkSharedPageHooked(u32 addr) {
+        current_address_space.MarkHookedPage(addr);
+    }
+
+    void FlushSharedLookups() {
+        std::unique_lock lock{invalidation_mutex};
+        flush_lookups.store(true, std::memory_order_relaxed);
+        if (SharedXlink()) {
+            invalidate_entire_cache = true;  // private blocks may link straight into the page's shared blocks
+        }
+        HaltExecution(HaltReason::CacheInvalidation);
     }
 
     HaltReason Run() {
@@ -236,6 +259,10 @@ private:
 
             ClearHalt(HaltReason::CacheInvalidation);
 
+            if (flush_lookups.exchange(false, std::memory_order_acq_rel) && current_state.lookup_cache) {
+                current_state.lookup_cache->Flush();  // Purplish: a page of this task went private (FlushSharedLookups)
+            }
+
             if (!invalidate_entire_cache && LookupFlushOnRange() && current_state.lookup_cache) {
                 current_state.lookup_cache->Flush();   // IOSUSER_JIT_LOOKUP_FLUSH=1: the old flush on every invalidation (A/B)
             }
@@ -277,6 +304,7 @@ private:
     std::mutex invalidation_mutex;
     boost::icl::interval_set<u32> invalid_cache_ranges;
     bool invalidate_entire_cache = false;
+    std::atomic<bool> flush_lookups{false};
 };
 
 Jit::Jit(UserConfig conf)
@@ -303,6 +331,18 @@ void Jit::ReserveBlockTables(size_t blocks) {
 
 void Jit::SetPageTable(void* pt) {
     impl->SetPageTable(pt);
+}
+
+void Jit::SetPrivateSharedPages(const std::atomic<std::atomic<std::uint64_t>*>* bits, std::uint32_t lo, std::uint32_t npages) {
+    impl->SetPrivateSharedPages(bits, lo, npages);
+}
+
+void Jit::MarkSharedPageHooked(std::uint32_t addr) {
+    impl->MarkSharedPageHooked(addr);
+}
+
+void Jit::FlushSharedLookups() {
+    impl->FlushSharedLookups();
 }
 
 void Jit::ParkInSharedCode() {

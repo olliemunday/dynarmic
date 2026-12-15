@@ -22,6 +22,13 @@ public:
 
     void InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
 
+    // Purplish (cross-task shared-cache space): the guest 4K page at addr joins the hooked set (a task made it
+    // private). Every block of this space that touches the page leaves the lookup tables and its incoming
+    // links are unlinked (the code stays: other tasks' threads may be running it). Later blocks stop before
+    // the page and no branch links into it (AddressSpace::hooked_pages). Idempotent; takes space_mutex even
+    // when the page is already hooked (ordering with a translation in flight: see GetOrEmit).
+    void MarkHookedPage(u32 addr);
+
 protected:
     friend class A32Core;
 

@@ -89,6 +89,54 @@ public:
     bool InSharedRange(u32 pc) const { return (pc >= sc_lo && pc < sc_hi) || (pc >= sc_lo2 && pc < sc_hi2); }
     static thread_local AddressSpace* tls_private;
 
+    // Purplish per-page shared-cache privatisation (a task that patched shared-cache code, Substrate hooks).
+    // Task side (a per-task space): host-owned bitmap of the guest 4K pages in [task_pages_lo, +task_pages_n
+    // pages) this task stored into. Resolve translates those pages in the task's own space; every other page
+    // of the shared range keeps using sc_space. The bitmap pointer is published late (atomic; null = none).
+    const std::atomic<std::atomic<u64>*>* task_pages = nullptr;
+    u32 task_pages_lo = 0;
+    u32 task_pages_n = 0;
+    // Set by the first Jit of the task, before any thread runs in this space; later calls (the same values) are no-ops.
+    void SetTaskPages(const std::atomic<std::atomic<u64>*>* bits, u32 lo, u32 npages) {
+        std::lock_guard<std::recursive_mutex> lk(space_mutex);
+        if (task_pages == bits && task_pages_lo == lo && task_pages_n == npages) {
+            return;
+        }
+        task_pages_lo = lo;
+        task_pages_n = npages;
+        task_pages = bits;
+    }
+    // True if the 4 bytes at pc (a T32 instruction may straddle a page end) touch a page this task made private.
+    bool TaskPagePrivate(u32 pc) const {
+        if (!task_pages) {
+            return false;
+        }
+        const std::atomic<u64>* b = task_pages->load(std::memory_order_acquire);
+        if (!b) {
+            return false;
+        }
+        const auto test = [&](u32 a) {
+            const u32 i = (a - task_pages_lo) >> 12;
+            return a >= task_pages_lo && i < task_pages_n && ((b[i >> 6].load(std::memory_order_relaxed) >> (i & 63)) & 1);
+        };
+        return test(pc) || ((pc >> 12) != ((pc + 3) >> 12) && test(pc + 3));
+    }
+    // Shared side (the cross-task space): every page some task made private ("hooked", never shrinks). This space
+    // never links into a hooked page and never translates a block that runs on into one past its first page, so a
+    // task that routes its private pages elsewhere (TaskPagePrivate) never reaches their shared translations.
+    // 1M bits (one per guest 4K page), allocated on the first hooked page.
+    static constexpr size_t kHookedWords = (size_t(1) << 20) / 64;
+    std::atomic<std::atomic<u64>*> hooked_pages{nullptr};
+    bool PageHooked(u32 page) const {
+        const std::atomic<u64>* b = hooked_pages.load(std::memory_order_acquire);
+        return b && ((b[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1);
+    }
+    bool AnyHookedPages() const { return hooked_pages.load(std::memory_order_acquire) != nullptr; }
+    // This space may link a branch to (or install a block for) target: not into a hooked page.
+    bool LinkAllowed(IR::LocationDescriptor target) const { return !PageHooked(static_cast<u32>(target.Value()) >> 12); }
+    // [pc, end_pc) runs on past its first page into a hooked one.
+    bool SpansIntoHooked(u32 pc, u32 end_pc) const;
+
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
 
     void ClearCache();

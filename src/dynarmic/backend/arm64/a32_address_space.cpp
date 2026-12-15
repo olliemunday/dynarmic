@@ -13,8 +13,10 @@
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
+#include "dynarmic/frontend/A32/a32_ir_emitter.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/frontend/A32/translate/a32_translate.h"
+#include "dynarmic/frontend/A32/translate/translate_callbacks.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/opt/passes.h"
@@ -168,8 +170,55 @@ A32AddressSpace::~A32AddressSpace() {
     UnregisterSpace();
 }
 
+namespace {
+// Purplish: translation for a space with hooked pages (cross-task shared-cache space): the block ends before an
+// instruction whose bytes reach a hooked page other than the block's first page (a T32 instruction may straddle
+// the page end), so a shared block entered in a clean page never runs a hooked page's unpatched code.
+struct StopBeforeHookedPage final : A32::TranslateCallbacks {
+    StopBeforeHookedPage(A32::TranslateCallbacks* in, const AddressSpace& space)
+            : in(in), space(space) {}
+    std::optional<std::uint32_t> MemoryReadCode(A32::VAddr vaddr) override { return in->MemoryReadCode(vaddr); }
+    bool PreCodeReadHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override {
+        const u32 start = A32::LocationDescriptor{ir.block.Location()}.PC();
+        if (pc != start && space.SpansIntoHooked(start, pc + 4)) {
+            ir.SetTerm(IR::Term::LinkBlock{ir.current_location});
+            return false;
+        }
+        return in->PreCodeReadHook(is_thumb, pc, ir);
+    }
+    void PreCodeTranslationHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override { in->PreCodeTranslationHook(is_thumb, pc, ir); }
+    std::uint64_t GetTicksForCode(bool is_thumb, A32::VAddr vaddr, std::uint32_t instruction) override { return in->GetTicksForCode(is_thumb, vaddr, instruction); }
+    A32::TranslateCallbacks* in;
+    const AddressSpace& space;
+};
+}  // namespace
+
+void A32AddressSpace::MarkHookedPage(u32 addr) {
+    const u32 page = addr >> 12;
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex);
+    std::atomic<u64>* b = hooked_pages.load(std::memory_order_acquire);
+    if (!b) {
+        b = new std::atomic<u64>[kHookedWords];
+        for (size_t i = 0; i < kHookedWords; ++i) {
+            b[i].store(0, std::memory_order_relaxed);
+        }
+        hooked_pages.store(b, std::memory_order_seq_cst);
+    }
+    const u64 bit = u64(1) << (page & 63);
+    if (b[page >> 6].fetch_or(bit, std::memory_order_seq_cst) & bit) {
+        return;  // already hooked (by another task): nothing of this space reaches into it any more
+    }
+    // Blocks that start in the page or run on into it: out of the tables, incoming links unlinked. The bit is
+    // set first, so no later link or relink goes back into the page. The code is never freed here.
+    boost::icl::interval_set<u32> r;
+    r.add(boost::icl::discrete_interval<u32>::closed(page << 12, (page << 12) | 0xfff));
+    InvalidateBasicBlocks(block_ranges.InvalidateRanges(r));
+}
+
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+    StopBeforeHookedPage stop{conf.callbacks, *this};
+    A32::TranslateCallbacks* const tcb = AnyHookedPages() ? static_cast<A32::TranslateCallbacks*>(&stop) : conf.callbacks;
+    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, tcb, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
 
     Optimization::PolyfillPass(ir_block, {});
     Optimization::NamingPass(ir_block);

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,6 +44,18 @@ public:
 
     /// Translate PCs in [lo, hi) into `sc` (a space shared by all tasks; its code must be identical in every task).
     void SetSharedCodeRange(std::shared_ptr<SharedSpace> sc, std::uint32_t lo, std::uint32_t hi, std::uint32_t lo2 = 0, std::uint32_t hi2 = 0);
+
+    /// Purplish per-page privatisation of shared code. `bits` (host-owned, outlives this Jit; the pointer it holds
+    /// may be published later) marks the guest 4K pages in [lo, lo + npages * 4K) this task stored into: they
+    /// are translated in this Jit's own space, the rest of the shared range keeps using the shared space.
+    /// Set on the task's space (every Jit sharing it sees it).
+    void SetPrivateSharedPages(const std::atomic<std::atomic<std::uint64_t>*>* bits, std::uint32_t lo, std::uint32_t npages);
+    /// Call on the Jit that owns the shared space (any thread), after the task's page bit is set and before its
+    /// store into the page lands: the shared space stops reaching into the page (see A32AddressSpace::MarkHookedPage).
+    void MarkSharedPageHooked(std::uint32_t addr);
+    /// A page of this task went private: drop this Jit's lookup cache (it may hold shared translations of the
+    /// page) at its next cache-invalidation point. Safe from any thread (halts the Jit like ClearCache).
+    void FlushSharedLookups();
 
     /// Code pool pressure: call from a callback (e.g. CallSVC) made by code of the shared space set with
     /// SetSharedCodeRange, around host work that may block. While parked, this Jit's private space can

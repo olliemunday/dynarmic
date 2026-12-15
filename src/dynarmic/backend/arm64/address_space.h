@@ -37,8 +37,13 @@ namespace Dynarmic::Backend::Arm64 {
 // all spaces (one global source), so a tag that equals the target space's current generation proves the
 // entry came from that space after its last drop. PURPLISH_JIT_LOOKUP_CACHE / IOSUSER_JIT_LOOKUP_CACHE:
 // 0 = always take the space lock (old path), 1 = cache (default).
+// Purplish: sized per Jit. A new cache has 2^kMinBits entries (8 KB) and doubles, up to 2^kMaxBits (64 KB),
+// each time this Jit's lookups have evicted a live entry as many times as it has slots: most threads sit
+// blocked and do few lookups, so they stay small. Owned by one Jit and touched only by the thread running it
+// (Resolve replaces it on that thread); Create / Destroy, not new / delete.
 struct LookupCache {
-    static constexpr unsigned kBits = 11;  // 2048 entries, 64 KB per Jit
+    static constexpr unsigned kMinBits = 8;
+    static constexpr unsigned kMaxBits = 11;
     static constexpr u64 kHashMul = 0x9E3779B97F4A7C15ull;
     struct Entry {
         u64 desc;
@@ -49,12 +54,22 @@ struct LookupCache {
     // Holds ~0, which no generation reaches: empty entries (and entries Resolve wants to see again,
     // for hit counting) point here so the dispatcher's inline probe misses them.
     static const std::atomic<u64> kNever;
-    static size_t Index(u64 desc) { return static_cast<size_t>((desc * kHashMul) >> (64 - kBits)); }
-    LookupCache() { Flush(); }
+    // Header (32 bytes, EmitLookupProbe reads `shift` at +0 and the entries from +32).
+    u64 shift;          // 64 - bits
+    u32 bits;
+    u32 evictions = 0;  // live entries replaced since this size was set
+    u64 pad[2] = {};
+    Entry* e() { return reinterpret_cast<Entry*>(this + 1); }
+    size_t Index(u64 desc) const { return static_cast<size_t>((desc * kHashMul) >> shift); }
+    static LookupCache* Create(unsigned bits);
+    static void Destroy(LookupCache* c) { std::free(c); }
+    // The slot for desc, after growing the cache when it has been evicting a lot (may replace *cache).
+    // min_bits: size of a new cache (A64 Jits start at kMaxBits: iOS 7 boot was 10% slower on small caches).
+    static Entry& SlotFor(LookupCache** cache, u64 desc, unsigned min_bits = kMinBits);
     void Flush();
-    Entry e[size_t(1) << kBits];
 };
 static_assert(sizeof(LookupCache::Entry) == 32);  // EmitLookupProbe indexes with LSL 5
+static_assert(sizeof(LookupCache) == 32);         // EmitLookupProbe: entries at +32
 
 // Dispatcher fast path: probes the running Jit's LookupCache inline (the same hit rule as Resolve /
 // Route: desc equal and entry gen equal to the source space's current lookup_gen, acquire). Expects the

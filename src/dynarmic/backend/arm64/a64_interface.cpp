@@ -55,7 +55,7 @@ struct Jit::Impl final {
     };
 
     ~Impl() {
-        delete current_state.lookup_cache;
+        LookupCache::Destroy(current_state.lookup_cache);
     }
 
     void SetTaskSpace(Impl* owner) {

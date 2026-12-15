@@ -52,7 +52,7 @@ struct Jit::Impl final {
 
     ~Impl() {
         current_address_space.shared_space_users--;
-        delete current_state.lookup_cache;
+        LookupCache::Destroy(current_state.lookup_cache);
     }
 
     // For one Run()/Step(): this host thread's private space and halt word, and the thread counted

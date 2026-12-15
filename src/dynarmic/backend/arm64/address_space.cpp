@@ -272,9 +272,46 @@ thread_local LookupCounts tls_lookups{0, 0};
 const std::atomic<u64> LookupCache::kNever{~0ull};
 
 void LookupCache::Flush() {
-    for (Entry& x : e) {
-        x = Entry{0, nullptr, 0, &kNever};
+    Entry* const p = e();
+    for (size_t i = 0, n = size_t(1) << bits; i < n; i++) {
+        p[i] = Entry{0, nullptr, 0, &kNever};
     }
+    // evictions survive a flush: Jits that are flushed often (A64 invalidations) still grow to their working set.
+}
+
+LookupCache* LookupCache::Create(unsigned bits) {
+    void* m = std::malloc(sizeof(LookupCache) + (sizeof(Entry) << bits));
+    if (!m) {
+        throw std::bad_alloc();
+    }
+    LookupCache* c = new (m) LookupCache;
+    c->bits = bits;
+    c->shift = 64 - bits;
+    c->Flush();
+    return c;
+}
+
+LookupCache::Entry& LookupCache::SlotFor(LookupCache** cache, u64 desc, unsigned min_bits) {
+    LookupCache* c = *cache;
+    if (!c) {
+        c = *cache = Create(min_bits);  // first miss of this Jit
+    } else if (c->bits < kMaxBits && c->evictions >= (u32(1) << c->bits)) {
+        // Working set bigger than the cache: double it, keeping the entries (rehashed; a lost collision is a miss).
+        LookupCache* const n = Create(c->bits + 1);
+        const Entry* const old = c->e();
+        for (size_t i = 0, k = size_t(1) << c->bits; i < k; i++) {
+            if (old[i].gen) {
+                n->e()[n->Index(old[i].desc)] = old[i];
+            }
+        }
+        Destroy(c);
+        c = *cache = n;
+    }
+    Entry& slot = c->e()[c->Index(desc)];
+    if (slot.gen && slot.desc != desc) {
+        ++c->evictions;  // counted here, where every miss that will fill this slot passes
+    }
+    return slot;
 }
 
 void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset) {
@@ -284,13 +321,14 @@ void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset) {
     code.LDR(X2, Xstate, cache_offset);
     code.CBZ(X2, miss);  // no cache yet (first miss creates it)
     code.MOV(X3, LookupCache::kHashMul);
+    code.LDR(X1, X2);  // shift (header +0)
     code.MUL(X3, X0, X3);
-    code.LSR(X3, X3, 64 - LookupCache::kBits);
+    code.LSR(X3, X3, X1);
     code.ADD(X2, X2, X3, LSL, 5);
-    code.LDP(X3, Xscratch0, X2);  // desc, ptr
+    code.LDP(X3, Xscratch0, X2, 32);  // desc, ptr (entries start after the 32-byte header)
     code.CMP(X3, X0);
     code.B(NE, miss);
-    code.LDP(X3, X1, X2, 16);  // gen, genp
+    code.LDP(X3, X1, X2, 48);  // gen, genp
     code.LDAR(X1, X1);
     code.CMP(X1, X3);
     code.B(NE, miss);
@@ -344,11 +382,7 @@ CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** c
     LookupCache::Entry* slot = nullptr;
     const u64 key = descriptor.Value();
     if (cache && LookupCacheOn()) {
-        LookupCache* c = *cache;
-        if (!c) {
-            c = *cache = new LookupCache{};  // first miss of this Jit
-        }
-        slot = &c->e[LookupCache::Index(key)];
+        slot = &LookupCache::SlotFor(cache, key);
         if (slot->desc == key && slot->gen == target->lookup_gen.load(std::memory_order_acquire)) {
             if (counting) {
                 LookupCounts& lc = tls_lookups;

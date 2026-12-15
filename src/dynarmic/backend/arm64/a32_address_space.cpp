@@ -206,7 +206,11 @@ void A32AddressSpace::MarkHookedPage(u32 addr) {
     }
     const u64 bit = u64(1) << (page & 63);
     if (b[page >> 6].fetch_or(bit, std::memory_order_seq_cst) & bit) {
-        return;  // already hooked (by another task): nothing of this space reaches into it any more
+        // Already hooked (by another task): nothing of this space reaches into it any more. Still make every
+        // lookup cache entry into this space miss: the hooking task's other threads may hold entries for the page
+        // (shared translations of it) that their inline dispatcher probe would hit until their next halt.
+        BumpLookupGen();
+        return;
     }
     // Blocks that start in the page or run on into it: out of the tables, incoming links unlinked. The bit is
     // set first, so no later link or relink goes back into the page. The code is never freed here.

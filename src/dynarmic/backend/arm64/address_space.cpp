@@ -114,6 +114,7 @@ namespace {
 std::mutex g_spaces_mu;
 std::vector<AddressSpace*> g_spaces;
 std::atomic<u64> g_reclaims{0}, g_reclaimed_bytes{0}, g_alloc_failures{0}, g_small_chunks{0}, g_bails{0};
+std::atomic<u64> g_sc_overflow{0};  // shared-cache blocks translated in a task space because the shared space was at its cap
 }  // namespace
 }  // namespace Dynarmic::Backend::Arm64
 
@@ -159,6 +160,23 @@ extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsign
     *small_chunks = g_small_chunks.load();
     *bails = g_bails.load();
 }
+
+// Purplish: cap on the A32 shared-cache space (bytes; 0 = none), and the blocks that went to task spaces past it.
+extern "C" void dynarmic_set_shared_cap(size_t bytes) {
+    Dynarmic::Backend::Arm64::AddressSpace::sc_cap_bytes.store(bytes, std::memory_order_relaxed);
+}
+extern "C" unsigned long long dynarmic_jit_sc_overflow() {
+    return Dynarmic::Backend::Arm64::g_sc_overflow.load();
+}
+
+namespace Dynarmic::Backend::Arm64 {
+std::atomic<size_t> AddressSpace::sc_cap_bytes{0};
+
+bool AddressSpace::AtSharedCap() const {
+    const size_t cap = sc_cap_bytes.load(std::memory_order_relaxed);
+    return cap && !reclaimable && role64 == 0 && (sc_capped.load(std::memory_order_relaxed) || reserved_bytes.load(std::memory_order_relaxed) >= cap);
+}
+}  // namespace Dynarmic::Backend::Arm64
 
 // Purplish perf hook (native/host/perf.cpp sets it when IOSUSER_PERF=1; null = off, one load and branch per
 // compile / invalidation, nothing on block-cache hits). Called on the thread doing the work, except kind 4.
@@ -344,10 +362,17 @@ CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** c
         if (++tls_lookups.n >= 1024) FlushLookupCounts(1024);
     }
     u64 gen = 0;
-    CodePtr p = target->GetOrEmit(descriptor, &gen);
-    if (!p && target != priv && priv->TaskPagePrivate(pc)) {
+    // Purplish: the shared space at its cap (AtSharedCap) only serves what it already holds.
+    const bool sc_full = target != priv && target->AtSharedCap();
+    CodePtr p = target->GetOrEmit(descriptor, &gen, !sc_full);
+    if (!p && target != priv) {
         // The page went private for this task while this lookup was on its way into the shared space
-        // (GetOrEmit refused to translate it there): translate it here instead.
+        // (GetOrEmit refused to translate it there), or the shared space is at its cap or found no code memory:
+        // translate it here instead. Unmodified shared-cache code translates the same in any space, and per-task
+        // spaces are reclaimable.
+        if (!priv->TaskPagePrivate(pc)) {
+            ++g_sc_overflow;
+        }
         target = priv;
         p = target->GetOrEmit(descriptor, &gen);
     }
@@ -383,7 +408,7 @@ unsigned long long AddressSpace::PerfLock(std::unique_lock<std::recursive_mutex>
     return (reclaimable ? 0ull : 1ull) | (cause << 1);
 }
 
-CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out) {
+CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out, bool may_emit) {
     // Hit path without space_mutex. The generation is read before the lookup: every change that drops an
     // entry also bumps lookup_gen after it (under table_mu), so a pointer seen just before its erase is tagged
     // with a generation that is already stale; entries are inserted only after their code is flushed.
@@ -440,6 +465,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out)
             hook(1, wait_ns, wait_a, 0);
         }
         return block_entry;
+    }
+    if (!may_emit) {
+        return nullptr;
     }
     if (AnyHookedPages() && tls_private && tls_private != this && tls_private->sc_space == this &&
         tls_private->TaskPagePrivate(static_cast<u32>(descriptor.Value()))) {
@@ -609,6 +637,19 @@ bool AddressSpace::AddChunk(size_t min_size) {
     // retry; then smaller chunks (a 4 MB shared-cache chunk may find no 4 MB hole), down to what this
     // block needs.
     const size_t floor = std::max(round64k(min_size), size_t(64) << 10);
+    if (const size_t cap = sc_cap_bytes.load(std::memory_order_relaxed); cap && !reclaimable && role64 == 0) {
+        // Purplish: the A32 shared-cache space stops at its cap (Resolve sends the rest to task spaces). Take a
+        // smaller last chunk that still fits, else refuse.
+        const size_t have = reserved_bytes.load();
+        const size_t room = have < cap ? ((cap - have) & ~size_t(0xffff)) : 0;
+        if (room < floor) {
+            if (!sc_capped.exchange(true)) {
+                std::fprintf(stderr, "[jit] shared-cache space at its cap (%zu MB): new shared-cache code goes to task spaces\n", cap >> 20);
+            }
+            return false;
+        }
+        n = std::min(n, room);
+    }
     std::unique_ptr<Chunk> chunk;
     bool reclaimed = false;
     while (!chunk) {

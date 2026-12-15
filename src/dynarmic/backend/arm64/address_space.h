@@ -72,7 +72,13 @@ public:
     CodePtr Get(IR::LocationDescriptor descriptor);
 
     // gen_out (optional): lookup_gen read under space_mutex, valid for the returned pointer.
-    CodePtr GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out = nullptr);
+    // may_emit false: lookup only (nullptr on a miss).
+    CodePtr GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out = nullptr, bool may_emit = true);
+    // Purplish: the A32 cross-task shared-cache space stops growing at this many reserved bytes (0 = no cap); past
+    // it, shared-cache code it does not hold yet is translated in the running task's own (reclaimable) space.
+    static std::atomic<size_t> sc_cap_bytes;
+    std::atomic<bool> sc_capped{false};  // AddChunk refused a chunk that would pass the cap
+    bool AtSharedCap() const;
 
     // Cross-task code sharing: PCs in [sc_lo, sc_hi) are translated into sc_space (shared by every task),
     // everything else into the space of the task running on this host thread (tls_private).

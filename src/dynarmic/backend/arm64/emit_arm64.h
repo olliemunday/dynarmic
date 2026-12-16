@@ -81,6 +81,9 @@ enum class LinkTarget {
     GetCNTPCT,
     AddTicks,
     GetTicksRemaining,
+    // Purplish compact stubs (A32): BL + one data word each, see A32AddressSpace::EmitHelpers.
+    PageTableSlowPath,
+    ReturnToDispatcherSetPC,
 };
 
 struct Relocation {
@@ -166,6 +169,9 @@ struct EmitConfig {
 
     // Debugging
     bool very_verbose_debugging_output;
+
+    // Purplish: the frontend has the page_table_slow_path / return_to_dispatcher_set_pc helpers (compact stubs).
+    bool compact_stubs = false;
 };
 
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);

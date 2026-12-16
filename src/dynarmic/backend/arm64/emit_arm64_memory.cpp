@@ -5,6 +5,7 @@
 
 #include "dynarmic/backend/arm64/emit_arm64_memory.h"
 
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -210,10 +211,12 @@ constexpr size_t page_bits = 12;
 constexpr size_t page_size = 1 << page_bits;
 constexpr size_t page_mask = (1 << page_bits) - 1;
 
-// This function may use Xscratch0 as a scratch register
+// This function may use Xscratch0 as a scratch register (Xscratch1 instead when offset_out is given)
 // Trashes NZCV
+// Purplish: with offset_out, the page-boundary form computes Xaddr & page_mask into Xscratch1 and sets *offset_out, so
+// the lookup reuses it as the in-page offset instead of masking the address a second time.
 template<size_t bitsize>
-void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback) {
+void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool* offset_out = nullptr) {
     static_assert(bitsize == 8 || bitsize == 16 || bitsize == 32 || bitsize == 64 || bitsize == 128);
 
     if (bitsize == 8 || (ctx.conf.detect_misaligned_access_via_page_table & bitsize) == 0) {
@@ -240,9 +243,13 @@ void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oa
         code.B(NE, *fallback);
     } else {
         // If (addr & page_mask) > page_size - byte_size, use fallback.
-        code.AND(Xscratch0, Xaddr, page_mask);
-        code.CMP(Xscratch0, page_size - bitsize / 8);
+        const oaknut::XReg Xtmp = offset_out ? Xscratch1 : Xscratch0;
+        code.AND(Xtmp, Xaddr, page_mask);
+        code.CMP(Xtmp, page_size - bitsize / 8);
         code.B(HI, *fallback);
+        if (offset_out) {
+            *offset_out = true;
+        }
     }
 }
 
@@ -250,12 +257,15 @@ void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oa
 // May use Xscratch1 as scratch register
 // Address to read/write = [ret0 + ret1], ret0 is always Xscratch0 and ret1 is either Xaddr or Xscratch1
 // Trashes NZCV
+// Purplish: a store's NOWRITE test (entry bit 0) is one TBNZ to the fallback; EmitArm64 keeps that target in range
+// (EmitContext::short_deferred_pending).
 template<size_t bitsize>
 std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store = false) {
     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
-    EmitDetectMisalignedVAddr<bitsize>(code, ctx, Xaddr, fallback);
+    bool offset_ready = false;
+    EmitDetectMisalignedVAddr<bitsize>(code, ctx, Xaddr, fallback, ctx.conf.absolute_offset_page_table ? nullptr : &offset_ready);
 
     if (ctx.conf.silently_mirror_page_table || unused_top_bits == 0) {
         code.UBFX(Xscratch0, Xaddr, page_bits, valid_page_index_bits);
@@ -269,10 +279,8 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
 
     if (is_store && ctx.conf.page_table_pointer_mask_bits != 0) {
         // Purplish soft-table memory: bit 0 of an entry = copy-on-write / no-write; stores take the slow path.
-        oaknut::Label wr_ok;   // TBZ reaches only +-32 KB; the fallback block can be farther
-        code.TBZ(Xscratch0, 0, wr_ok);
-        code.B(*fallback);
-        code.l(wr_ok);
+        code.TBNZ(Xscratch0, 0, *fallback);
+        ctx.short_deferred_pending = true;
     }
 
     if (ctx.conf.page_table_pointer_mask_bits != 0) {
@@ -285,7 +293,9 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
     if (ctx.conf.absolute_offset_page_table) {
         return std::make_pair(Xscratch0, Xaddr);
     }
-    code.AND(Xscratch1, Xaddr, page_mask);
+    if (!offset_ready) {
+        code.AND(Xscratch1, Xaddr, page_mask);
+    }
     return std::make_pair(Xscratch0, Xscratch1);
 }
 
@@ -458,6 +468,30 @@ static void SlowPathFpAfterCall(oaknut::CodeGenerator& code, const SlowPathFpSta
     }
 }
 
+// Purplish compact slow path: `BL page_table_slow_path; .word desc` (A32AddressSpace::EmitHelpers) in place of
+// MOV/BL/MOV/B, for the common case: no live FPSR or standard FPCR to switch around the call, not ordered, at most
+// 64 bits, no memory-abort check.
+template<size_t bitsize>
+bool UseCompactSlowPath(EmitContext& ctx, bool ordered, const SlowPathFpState& fp) {
+    return ctx.conf.compact_stubs && bitsize <= 64 && !ordered && !fp.fpsr_live && !fp.fpcr_standard && !ctx.conf.check_halt_on_memory_access;
+}
+
+template<size_t bitsize>
+void EmitCompactSlowPath(oaknut::CodeGenerator& code, EmitContext& ctx, int addr_idx, int value_idx, bool is_store, CodePtr resume) {
+    const auto gpr_ok = [](int i) { return (i >= 0 && i <= 15) || (i >= 19 && i <= 23); };
+    ASSERT(gpr_ok(addr_idx) && gpr_ok(value_idx));
+    const u32 log2_bytes = bitsize == 8 ? 0 : bitsize == 16 ? 1 : bitsize == 32 ? 2 : 3;
+    EmitRelocation(code, ctx, LinkTarget::PageTableSlowPath);
+    // desc: bits 0-4 address register, 5-9 value register, 10 store, 11-12 log2(bytes), 13-24 and 29-30 the signed
+    // word offset from this word to the resume point (14 bits: the deferred code stays within +-32 KB of it, as for
+    // TBNZ, short_deferred_pending). Bits 25-28 and 31 stay zero: the word is a permanently undefined encoding.
+    const std::ptrdiff_t off = (resume - code.xptr<CodePtr>()) / 4;
+    ASSERT(off >= -(1 << 13) && off < (1 << 13));
+    const u32 uoff = static_cast<u32>(off) & 0x3fff;
+    code.dw(static_cast<u32>(addr_idx) | (static_cast<u32>(value_idx) << 5) | (is_store ? 1u << 10 : 0u) | (log2_bytes << 11) |
+            ((uoff & 0xfff) << 13) | ((uoff >> 12) << 29));
+}
+
 template<size_t bitsize>
 void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -478,6 +512,18 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
 
     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+
+    if (UseCompactSlowPath<bitsize>(ctx, ordered, fp)) {
+        ctx.short_deferred_pending = true;
+        auto resume = std::make_shared<CodePtr>(nullptr);
+        ctx.deferred_emits.emplace_back([&code, &ctx, addr_idx = Xaddr->index(), value_idx = Rvalue->index(), fallback, resume] {
+            code.l(*fallback);
+            EmitCompactSlowPath<bitsize>(code, ctx, addr_idx, value_idx, false, *resume);
+        });
+        code.l(*end);
+        *resume = code.xptr<CodePtr>();
+        return;
+    }
 
     ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
         code.l(*fallback);
@@ -520,6 +566,18 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
 
     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true);
     EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+
+    if (UseCompactSlowPath<bitsize>(ctx, ordered, fp)) {
+        ctx.short_deferred_pending = true;
+        auto resume = std::make_shared<CodePtr>(nullptr);
+        ctx.deferred_emits.emplace_back([&code, &ctx, addr_idx = Xaddr->index(), value_idx = Rvalue->index(), fallback, resume] {
+            code.l(*fallback);
+            EmitCompactSlowPath<bitsize>(code, ctx, addr_idx, value_idx, true, *resume);
+        });
+        code.l(*end);
+        *resume = code.xptr<CodePtr>();
+        return;
+    }
 
     ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fp] {
         code.l(*fallback);

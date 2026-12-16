@@ -58,6 +58,18 @@ static void EmitSetUpperLocationDescriptor(oaknut::CodeGenerator& code, EmitCont
     }
 }
 
+// R15 = pc, then the dispatcher. Purplish compact form: `BL return_to_dispatcher_set_pc; .word pc` (2 words for 4).
+static void EmitSetPCAndReturnToDispatcher(oaknut::CodeGenerator& code, EmitContext& ctx, u32 pc) {
+    if (ctx.conf.compact_stubs) {
+        EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcherSetPC);
+        code.dw(pc);
+        return;
+    }
+    code.MOV(Wscratch0, pc);
+    code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
+    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+}
+
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     EmitSetUpperLocationDescriptor(code, ctx, terminal.next, initial_location);
 
@@ -76,9 +88,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
     }
 
     code.l(fail);
-    code.MOV(Wscratch0, A32::LocationDescriptor{terminal.next}.PC());
-    code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+    EmitSetPCAndReturnToDispatcher(code, ctx, A32::LocationDescriptor{terminal.next}.PC());
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -88,9 +98,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
         EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
     }
 
-    code.MOV(Wscratch0, A32::LocationDescriptor{terminal.next}.PC());
-    code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+    EmitSetPCAndReturnToDispatcher(code, ctx, A32::LocationDescriptor{terminal.next}.PC());
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {

@@ -41,6 +41,9 @@ struct EmitContext {
     FastmemManager& fastmem;
 
     std::vector<std::function<void()>> deferred_emits;
+    // Purplish: a pending deferred emit is the target of a TBZ/TBNZ (+-32 KB). EmitArm64 then flushes the deferred
+    // code early enough to keep every such target in range.
+    bool short_deferred_pending = false;
 
     FP::FPCR FPCR(bool fpcr_controlled = true) const {
         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());

@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
 #include "dynarmic/backend/arm64/emit_arm64.h"
 
 #include <oaknut/oaknut.hpp>
@@ -269,7 +273,44 @@ static bool KeepsStandardFpcr(IR::Opcode op) {
     }
 }
 
+// Purplish code-size stats (IOSUSER_JIT_CODESIZE=<file>): host bytes per IR opcode, inline and deferred (slow
+// paths), plus block entry condition, terminal and padding, guest instructions and blocks. The file is rewritten
+// every 4096 blocks with cumulative totals.
+namespace {
+struct CodeSizeStats {
+    std::atomic<u64> inl[IR::OpcodeCount]{}, def[IR::OpcodeCount]{}, cnt[IR::OpcodeCount]{};
+    std::atomic<u64> blocks{0}, guest{0}, cond{0}, term{0}, tail{0}, total{0}, flush{0};
+};
+const char* CodeSizePath() {
+    static const char* p = std::getenv("IOSUSER_JIT_CODESIZE");
+    return p;
+}
+CodeSizeStats& CS() {
+    static CodeSizeStats s;
+    return s;
+}
+void CodeSizeDump() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    FILE* f = std::fopen(CodeSizePath(), "w");
+    if (!f) return;
+    auto& s = CS();
+    std::fprintf(f, "blocks %llu guest %llu total %llu cond %llu term %llu tail %llu flush %llu\n",
+                 (unsigned long long)s.blocks.load(), (unsigned long long)s.guest.load(), (unsigned long long)s.total.load(),
+                 (unsigned long long)s.cond.load(), (unsigned long long)s.term.load(), (unsigned long long)s.tail.load(),
+                 (unsigned long long)s.flush.load());
+    for (size_t i = 0; i < IR::OpcodeCount; i++) {
+        if (s.cnt[i].load() == 0) continue;
+        std::fprintf(f, "op %s %llu %llu %llu\n", IR::GetNameOf(static_cast<IR::Opcode>(i)).c_str(),
+                     (unsigned long long)s.cnt[i].load(), (unsigned long long)s.inl[i].load(), (unsigned long long)s.def[i].load());
+    }
+    std::fclose(f);
+}
+}  // namespace
+
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+    const bool cs_on = CodeSizePath() != nullptr;
+    std::vector<IR::Opcode> cs_def_ops;  // opcode of each pending deferred emit
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -295,6 +336,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
         code.l(pass);
     }
+    if (cs_on) CS().cond += code.xptr<CodePtr>() - ebi.entry_point;
 
     // Purplish: slow paths (deferred_emits) are reached by B.cond / CBZ / CBNZ, +-1 MB. A huge guest block (Minecraft PE
     // world generation: well over 1 MB of host code) put them out of range: OaknutException at the label, whole app
@@ -303,14 +345,23 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
 
-        if (!ctx.deferred_emits.empty() && code.xptr<CodePtr>() - deferred_base > 128 * 1024) {
+        // With a short (TBZ/TBNZ, +-32 KB) branch pending: main code since the last flush plus a bound on the pending
+        // deferred code (each is under 256 bytes) stays within 8 KB before the next IR inst. The farthest short branch
+        // then reaches past at most 8 KB of main code, one IR inst, the terminal and 8 KB of deferred code.
+        const size_t main_bytes = static_cast<size_t>(code.xptr<CodePtr>() - deferred_base);
+        if (!ctx.deferred_emits.empty() && (main_bytes > 128 * 1024 || (ctx.short_deferred_pending && main_bytes + ctx.deferred_emits.size() * 256 > 8 * 1024))) {
             oaknut::Label skip;
             fpsr_manager.LeaveStandard();  // deferred code may change the manager's state; start the flush from guest FPCR
             code.B(skip);
-            for (const auto& deferred_emit : ctx.deferred_emits) {
-                deferred_emit();
+            for (size_t di = 0; di < ctx.deferred_emits.size(); di++) {
+                CodePtr d0 = code.xptr<CodePtr>();
+                ctx.deferred_emits[di]();
+                if (cs_on) CS().def[static_cast<size_t>(cs_def_ops[di])] += code.xptr<CodePtr>() - d0;
             }
             ctx.deferred_emits.clear();
+            ctx.short_deferred_pending = false;
+            cs_def_ops.clear();
+            if (cs_on) CS().flush++;
             code.l(skip);
             deferred_base = code.xptr<CodePtr>();
         }
@@ -319,6 +370,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
             fpsr_manager.LeaveStandard();
         }
         fpsr_manager.SetStayAllowed(IsStandardHelperOp(inst->GetOpcode()));
+        CodePtr cs_i0 = code.xptr<CodePtr>();
 
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)                    \
@@ -344,12 +396,19 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
         reg_alloc.UpdateAllUses();
         reg_alloc.AssertAllUnlocked();
+        if (cs_on) {
+            const size_t oi = static_cast<size_t>(inst->GetOpcode());
+            CS().inl[oi] += code.xptr<CodePtr>() - cs_i0;
+            CS().cnt[oi]++;
+            cs_def_ops.resize(ctx.deferred_emits.size(), inst->GetOpcode());
+        }
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(code, ctx);
         }
     }
 
+    CodePtr cs_t0 = code.xptr<CodePtr>();
     fpsr_manager.LeaveStandard();  // linked blocks and the dispatcher expect the guest FPCR
     fpsr_manager.Spill();
 
@@ -357,14 +416,27 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
     EmitAddCycles(code, ctx, block.CycleCount());
     conf.emit_terminal(code, ctx);
+    CodePtr cs_t1 = code.xptr<CodePtr>();
     code.BRK(0);
+    if (cs_on) cs_def_ops.resize(ctx.deferred_emits.size(), IR::Opcode::Void);  // terminal slow paths
 
-    for (const auto& deferred_emit : ctx.deferred_emits) {
-        deferred_emit();
+    for (size_t di = 0; di < ctx.deferred_emits.size(); di++) {
+        CodePtr d0 = code.xptr<CodePtr>();
+        ctx.deferred_emits[di]();
+        if (cs_on) CS().def[static_cast<size_t>(cs_def_ops[di])] += code.xptr<CodePtr>() - d0;
     }
-    code.BRK(0);
+    // Purplish: no BRK after the deferred code (each slow path ends in a branch back); the one after the terminal
+    // stays, the stale-icache tripwire (native/cpu/dynarmic_a32.cpp sigill_handler).
 
     ebi.size = code.xptr<CodePtr>() - ebi.entry_point;
+    if (cs_on) {
+        auto& s = CS();
+        s.term += cs_t1 - cs_t0;
+        s.tail += 4;
+        s.total += ebi.size;
+        s.guest += block.CycleCount();
+        if ((++s.blocks & 4095) == 0) CodeSizeDump();
+    }
     return ebi;
 }
 

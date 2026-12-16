@@ -346,6 +346,69 @@ void A32AddressSpace::EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_ru
         code.RET();
     }
 
+    // Purplish compact stubs. Page-table slow path: `BL page_table_slow_path; .word desc` (emit_arm64_memory.cpp,
+    // EmitCompactSlowPath): desc bits 0-4 address register, 5-9 value register, 10 store, 11-12 log2(bytes),
+    // 13-24 + 29-30 signed word offset from the desc word to the resume point. The registers are only ever x0-x15 / x19-x23
+    // (GPR_ORDER): they are spilled to a frame indexed by register number, the address (and the store value) is read
+    // from it, the usual wrapped trampoline runs, a load's result (all of x16, as the inline stub's MOV) is written to
+    // the value register's slot, everything is reloaded and the stub resumes. NZCV is dead here (SpillFlags), the
+    // FPRs are saved by the wrapped trampoline; x16, x17 and x30 are scratch.
+    pi.page_table_slow_path = code.xptr<void*>();
+    {
+        oaknut::Label table, done, no_result;
+        code.SUB(SP, SP, 256);
+        for (int i = 0; i < 16; i += 2) {
+            code.STP(oaknut::XReg{i}, oaknut::XReg{i + 1}, SP, i * 8);
+        }
+        code.STP(X19, X20, SP, 19 * 8);
+        code.STP(X21, X22, SP, 21 * 8);
+        code.STP(X23, X30, SP, 23 * 8);  // x30 (the desc word's address) in slot 24
+        code.LDR(W17, X30);
+        code.UBFX(X16, X17, 0, 5);
+        code.LDR(X16, SP, X16, LSL, 3);
+        code.UBFX(X17, X17, 5, 5);
+        code.LDR(X17, SP, X17, LSL, 3);
+        code.LDR(W0, X30);
+        code.UBFX(X0, X0, 10, 3);  // store + 2 * log2(bytes)
+        code.ADR(X1, table);
+        code.ADD(X1, X1, X0, LSL, 3);
+        code.BR(X1);
+        code.l(table);
+        void* const fns[8] = {pi.wrapped_read_memory_8, pi.wrapped_write_memory_8, pi.wrapped_read_memory_16, pi.wrapped_write_memory_16,
+                              pi.wrapped_read_memory_32, pi.wrapped_write_memory_32, pi.wrapped_read_memory_64, pi.wrapped_write_memory_64};
+        for (void* fn : fns) {
+            code.BL(fn);
+            code.B(done);
+        }
+        code.l(done);
+        code.LDR(X30, SP, 24 * 8);
+        code.LDR(W0, X30);
+        code.TBNZ(W0, 10, no_result);
+        code.UBFX(X1, X0, 5, 5);
+        code.STR(X16, SP, X1, LSL, 3);
+        code.l(no_result);
+        code.SBFX(X1, X0, 29, 2);   // offset bits 12-13 (signed)
+        code.UBFX(X0, X0, 13, 12);  // offset bits 0-11
+        code.ORR(X0, X0, X1, LSL, 12);
+        code.ADD(X17, X30, X0, LSL, 2);
+        for (int i = 0; i < 16; i += 2) {
+            code.LDP(oaknut::XReg{i}, oaknut::XReg{i + 1}, SP, i * 8);
+        }
+        code.LDP(X19, X20, SP, 19 * 8);
+        code.LDP(X21, X22, SP, 21 * 8);
+        code.LDR(X23, SP, 23 * 8);
+        code.ADD(SP, SP, 256);
+        code.BR(X17);
+    }
+
+    // Unlinked block exit: `BL return_to_dispatcher_set_pc; .word pc` stores pc to R15 and returns to the dispatcher,
+    // as the inline MOV/MOVK/STR + B.
+    pi.return_to_dispatcher_set_pc = code.xptr<void*>();
+    {
+        code.LDR(Wscratch0, Xscratch2);
+        code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
+        code.B(pi.return_to_dispatcher);
+    }
 }
 
 void A32AddressSpace::EmitChunkHelpers(PreludeInfo& pi) {
@@ -510,6 +573,8 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
         .coprocessors = conf.coprocessors,
 
         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
+
+        .compact_stubs = true,
     };
 }
 

@@ -415,6 +415,10 @@ protected:
         void* get_cntpct;
         void* add_ticks;
         void* get_ticks_remaining;
+
+        // Purplish compact stubs (A32 only; null elsewhere).
+        void* page_table_slow_path = nullptr;
+        void* return_to_dispatcher_set_pc = nullptr;
     } prelude_info;
 
     struct Chunk {

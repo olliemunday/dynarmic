@@ -196,6 +196,7 @@ struct StopBeforeHookedPage final : A32::TranslateCallbacks {
 void A32AddressSpace::MarkHookedPage(u32 addr) {
     const u32 page = addr >> 12;
     std::unique_lock<std::recursive_mutex> space_lock(space_mutex);
+    BumpEmitEpoch();  // parallel translations in flight re-check the page under the lock (ParInstall)
     std::atomic<u64>* b = hooked_pages.load(std::memory_order_acquire);
     if (!b) {
         b = new std::atomic<u64>[kHookedWords];

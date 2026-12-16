@@ -30,6 +30,7 @@ public:
     // the page and no branch links into it (AddressSpace::hooked_pages). Idempotent; takes space_mutex even
     // when the page is already hooked (ordering with a translation in flight: see GetOrEmit).
     void MarkHookedPage(u32 addr);
+    void StressMarkHooked(u32 addr) override { MarkHookedPage(addr); }
 
 protected:
     friend class A32Core;
@@ -42,6 +43,9 @@ protected:
     void OnReclaim() override { block_ranges.ClearCache(); }
     u64 GuestHash(u64 desc, u64 end_desc) override;
     void RegisterCachedBlock(u64 desc, u64 end_desc) override;
+    // Purplish parallel translation: fastmem blocks carry absolute patch sites (and FastmemCallback changes the
+    // manager the emitter reads), so they translate under space_mutex.
+    bool ParEmitAllowed() const override { return !conf.fastmem_pointer; }
 
     // Purplish: LDREX/STREX inline (UserConfig::inline_exclusive_access, page-table mode, fast monitor).
     bool InlineExclusives() const {

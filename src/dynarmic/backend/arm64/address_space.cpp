@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <new>
 #include <vector>
 
@@ -208,7 +209,51 @@ unsigned long long PerfNow() {
     return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 thread_local int perf_depth = 0;  // GetOrEmit nesting (IOSUSER_JIT_XLINK: Link emits into the shared-cache space)
+// Purplish parallel translation: space_mutex sections of GetOrEmit this thread is in (a nested GetOrEmit translates
+// under the lock), and the Branch sites FinishBlock left for GetOrEmit to flush after unlocking.
+thread_local int t_lock_depth = 0;
+struct LockDepth {
+    LockDepth() { ++t_lock_depth; }
+    ~LockDepth() { --t_lock_depth; }
+};
+thread_local std::vector<Dynarmic::Backend::Arm64::CodePtr> t_defer_sites;
+// Parallel translation counters: installed, dropped (another thread installed the block first), retranslated under
+// the lock because guest code may have changed (epoch) / a page was hooked meanwhile, locked path because the block
+// was too big for scratch / had fastmem patch sites or an interpret terminal; verify mode: same, different.
+std::atomic<unsigned long long> g_par_installs{0}, g_par_dup{0}, g_par_stale{0}, g_par_hooked{0}, g_par_big{0}, g_par_other{0};
+std::atomic<unsigned long long> g_par_vsame{0}, g_par_vdiff{0}, g_par_waits{0};
+// Scratch buffers: a small free list shared by all threads (a buffer is held only while translating one block).
+constexpr size_t kScratchBytes = 64 * 1024;
+std::mutex g_scratch_mu;
+std::vector<u32*> g_scratch_free;
+std::atomic<size_t> g_scratch_count{0};
+u32* ScratchGet() {
+    {
+        std::lock_guard<std::mutex> g(g_scratch_mu);
+        if (!g_scratch_free.empty()) {
+            u32* b = g_scratch_free.back();
+            g_scratch_free.pop_back();
+            return b;
+        }
+    }
+    void* m = std::aligned_alloc(64, kScratchBytes);
+    if (!m) {
+        throw std::bad_alloc();
+    }
+    ++g_scratch_count;
+    return static_cast<u32*>(m);
+}
+void ScratchPut(u32* b) {
+    std::lock_guard<std::mutex> g(g_scratch_mu);
+    g_scratch_free.push_back(b);
+}
 }  // namespace
+
+extern "C" void dynarmic_jit_par_stats(unsigned long long* out, size_t n) {
+    const unsigned long long v[] = {g_par_installs.load(), g_par_dup.load(), g_par_stale.load(), g_par_hooked.load(), g_par_big.load(),
+                                    g_par_other.load(), g_par_vsame.load(), g_par_vdiff.load(), g_scratch_count.load(), g_par_waits.load()};
+    for (size_t i = 0; i < n && i < sizeof(v) / sizeof(v[0]); i++) out[i] = v[i];
+}
 
 // Empty idle per-task spaces until about `want` bytes are back in the pool (host-side retry loops).
 extern "C" size_t dynarmic_jit_reclaim(size_t want) {
@@ -396,6 +441,12 @@ CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** c
         }
     }
     const u32 pc = static_cast<u32>(descriptor.Value());
+    if (const unsigned every = StressHookEvery()) {
+        thread_local unsigned n = 0;
+        if (++n % every == 0 && priv->sc_space && priv->InSharedRange(pc + 0x1000)) {
+            priv->sc_space->StressMarkHooked(pc + 0x1000);
+        }
+    }
     // Purplish: a shared-cache page this task stored into (TaskPagePrivate) is translated in its own space.
     AddressSpace* target = (priv->sc_space && priv->InSharedRange(pc) && !priv->TaskPagePrivate(pc)) ? priv->sc_space : priv;
     const bool counting = dynarmic_perf_hook != nullptr;
@@ -503,6 +554,14 @@ unsigned AddressSpace::StressSiteDropEvery() {
     return every;
 }
 
+unsigned AddressSpace::StressHookEvery() {
+    static const unsigned every = [] {
+        const char* e = std::getenv("IOSUSER_JIT_STRESS_HOOK");
+        return e ? static_cast<unsigned>(std::atoi(e)) : 0u;
+    }();
+    return every;
+}
+
 void AddressSpace::StressSiteDrop(unsigned pick) {
     std::unique_lock<std::recursive_mutex> space_lock(space_mutex);
     if (!recent_site_n) {
@@ -569,6 +628,46 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
         }
     }
     auto* const hook = dynarmic_perf_hook;
+    // Purplish parallel translation: translate into scratch before taking space_mutex (see ParTranslate). Not when
+    // this thread already holds a space's lock (a nested GetOrEmit: IOSUSER_JIT_XLINK links), and not with the
+    // precompiled cache installing (its blocks need the lock anyway; it is checked first below).
+    ParBlock par;
+    unsigned long long par_ns = 0;
+    struct InflightClaim {
+        std::atomic<u64>* slot = nullptr;
+        ~InflightClaim() {
+            if (slot) {
+                slot->store(0, std::memory_order_release);  // after the install and unlock (or a locked-path translation)
+                slot->notify_all();
+            }
+        }
+    } claim;  // destroyed after space_lock (declared before it)
+    if (may_emit && !t_lock_depth && ParEmitAllowed() && !(dynarmic_pcache_find && PcacheRole()) && ParEmitMode()) {
+        const u64 key = descriptor.Value() + 1;
+        std::atomic<u64>& slot = inflight[static_cast<size_t>((key * LookupCache::kHashMul) >> (64 - kInflightBits))];
+        u64 cur = 0;
+        if (slot.compare_exchange_strong(cur, key, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            claim.slot = &slot;
+        }
+        if (cur == key) {
+            // Another thread is translating this block: wait for it, then find it under the lock as usual.
+            ++g_par_waits;
+            while (slot.load(std::memory_order_acquire) == key) {
+                slot.wait(key, std::memory_order_acquire);
+            }
+        } else {
+            const auto t0 = hook ? PerfNow() : 0;
+            ParTranslate(descriptor, par);
+            par_ns = hook ? PerfNow() - t0 : 0;
+            static const unsigned delay_us = [] {
+                const char* e = std::getenv("IOSUSER_JIT_PAR_DELAY_US");  // test only: widen the translate-install window
+                return e ? static_cast<unsigned>(std::atoi(e)) : 0u;
+            }();
+            if (delay_us && par.buf) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            }
+        }
+    }
     std::unique_lock<std::recursive_mutex> space_lock(space_mutex, std::defer_lock);
     unsigned long long wait_ns = 0, wait_a = 0;
     if (hook) {
@@ -576,7 +675,11 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
     } else {
         space_lock.lock();
     }
+    LockDepth depth_guard;
     if (CodePtr block_entry = Get(descriptor)) {
+        if (par.buf) {
+            ++g_par_dup;  // another thread installed it while this one translated: drop ours
+        }
         if (gen_out) {
             *gen_out = lookup_gen.load(std::memory_order_relaxed);  // under space_mutex
         }
@@ -593,7 +696,8 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
         // Purplish: the requesting task made this page private after choosing this space (its store into the
         // page may land while we translate): never translate its patched code into the cross-task space.
         // Resolve retries in the task's own space. (MarkHookedPage takes space_mutex after the task's page bit
-        // is set and before the store, so a translation that got the lock first read the unpatched code.)
+        // is set and before the store, so a translation that got the lock first read the unpatched code; one made
+        // outside the lock, ParTranslate, is installed only if MarkHookedPage has not bumped emit_epoch since.)
         return nullptr;
     }
     // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
@@ -607,6 +711,33 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
             }
             return p;
         }
+    }
+
+    if (par.buf) {
+        if (hook) {
+            perf_holder.store(1, std::memory_order_relaxed);
+        }
+        std::vector<CodePtr>& sites = t_defer_sites;
+        sites.clear();
+        bool no_mem = false;
+        const auto t0 = hook ? PerfNow() : 0;
+        CodePtr p = ParInstall(descriptor, par, &no_mem);
+        if (p || no_mem) {
+            if (gen_out) {
+                *gen_out = lookup_gen.load(std::memory_order_relaxed);
+            }
+            if (hook) {
+                hook(0, par_ns + (PerfNow() - t0), wait_a, wait_ns);
+            }
+            space_lock.unlock();
+            // Branch sites relinked to the new block (flushed itself before they were patched): until this flush
+            // another core may still fetch their unlinked form, which goes through the dispatcher.
+            for (CodePtr site : sites) {
+                mem.invalidate(reinterpret_cast<u32*>(site), 4);
+            }
+            return p;  // nullptr: no code memory
+        }
+        // Guest code changed, a page was hooked, or no room without clearing: translate here, under the lock.
     }
 
     if (!hook) {
@@ -642,6 +773,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
     } else {
         space_lock.lock();
     }
+    BumpEmitEpoch();  // before the empty return: a translation in flight may have read the changed code
     const auto t0 = hook ? PerfNow() : 0;
     size_t dropped = 0;
     struct Report {
@@ -711,6 +843,7 @@ void AddressSpace::ClearCache() {
             if (h) h(3, PerfNow() - t0, 0, 0);
         }
     } report{hook, hook ? PerfNow() : 0};
+    BumpEmitEpoch();
     BumpLookupGen();  // code memory may be reused below
     {
         std::unique_lock<std::shared_mutex> table_lock(table_mu);
@@ -889,6 +1022,7 @@ bool AddressSpace::TryReclaim() {
     }
     // Lookup caches of parked / idle Jits may hold pointers into the chunks freed below: they miss from here
     // on (seq_cst, before reclaiming = false, so a thread that gets back in via EnterActive sees it).
+    BumpEmitEpoch();
     BumpLookupGen();
     {
         std::unique_lock<std::shared_mutex> table_lock(table_mu);
@@ -1070,7 +1204,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
     return block_info;
 }
 
-void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location) {
+void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location, std::vector<CodePtr>* defer_sites) {
     Link(block_info);
     // Purplish (S1): flush the new block from the icache before any other block can branch to it.
     // RelinkForDescriptor patches live blocks that other threads of a shared space may be running;
@@ -1086,8 +1220,177 @@ void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescrip
         it.value().code = block_info.entry_point;
         block_count++;
     }
-    RelinkForDescriptor(location, block_info.entry_point);
+    RelinkForDescriptor(location, block_info.entry_point, defer_sites);
     ProtectCodeMemory();
+}
+
+int AddressSpace::ParEmitMode() {
+    // Read on first use (a guest thread: after the iPhone app has applied purplish.env).
+    static const int mode = [] {
+        const char* e = std::getenv("PURPLISH_JIT_PAR_EMIT");
+        if (!e) e = std::getenv("IOSUSER_JIT_PAR_EMIT");
+        return e ? std::atoi(e) : 1;
+    }();
+    return mode;
+}
+
+AddressSpace::ParBlock::~ParBlock() {
+    if (buf) {
+        ScratchPut(buf);
+    }
+}
+
+// Purplish parallel translation, first half (no lock held). The translation reads guest code (GenerateIR: code words,
+// constant memory) exactly as under the lock; what the lock gave the locked path is that no invalidation of this
+// space could complete between that read and the block's registration (InvalidateBasicBlocks needs space_mutex, and
+// a later one finds the block in block_ranges). Here the space's emit_epoch, read (acquire) before the first guest
+// code read, stands in for it: every invalidation bumps it under space_mutex, and ParInstall installs only if it is
+// unchanged, so an invalidation either precedes the read (its code change is visible to it) or follows the
+// registration (it drops the block). Hooked pages change emit_epoch too (MarkHookedPage), so StopBeforeHookedPage's
+// cut and the requester's TaskPagePrivate route are re-checked under the lock as well.
+// The emitter is position-independent apart from relocations and link sites (filled by Link at the destination)
+// and literal / slot alignment (EmitBlockLinkRelocation pads on xptr mod 8, code.align on the offset): the scratch
+// buffer is 16-byte aligned with the block at offset `align`, and ParInstall starts it at the same address mod 16.
+void AddressSpace::ParTranslate(IR::LocationDescriptor descriptor, ParBlock& par) {
+    const u32 pc = static_cast<u32>(descriptor.Value());
+    if (AnyHookedPages() && tls_private && tls_private != this && tls_private->sc_space == this && tls_private->TaskPagePrivate(pc)) {
+        return;  // the locked path refuses it (Resolve retries in the task's own space)
+    }
+    par.epoch = emit_epoch.load(std::memory_order_acquire);
+    IR::Block ir_block = GenerateIR(descriptor);
+    const size_t estimate = ir_block.size() * 128 + 2048;  // Emit's bound (EmitArm64 does not bounds-check)
+    if (estimate + 16 > kScratchBytes) {
+        ++g_par_big;
+        return;
+    }
+    const IR::Terminal term = ir_block.GetTerminal();
+    if (boost::get<IR::Term::Interpret>(&term)) {
+        ++g_par_other;
+        return;
+    }
+    par.desc = ir_block.Location().Value();
+    par.end_desc = ir_block.EndLocation().Value();
+    // Emit pads every block to 16 while the precompiled cache records (A32) or always (A64); else start where the
+    // next block will most likely go (no padding unless another block got there first).
+    const bool pad16 = role64 || (role32 && (dynarmic_pcache_record || dynarmic_pcache_find));
+    par.align = pad16 ? 0 : (next_align.load(std::memory_order_relaxed) & 15);
+    if (dynarmic_pcache_record && PcacheRole()) {
+        par.hash = GuestHash(par.desc, par.end_desc);
+    }
+    par.buf = ScratchGet();
+    oaknut::CodeGenerator sc{par.buf, par.buf};
+    sc.set_offset(par.align);
+    par.ebi = EmitArm64(sc, std::move(ir_block), GetEmitConfig(), fastmem_manager);
+    if (static_cast<size_t>(sc.offset()) > kScratchBytes) {
+        std::fprintf(stderr, "[jit] block of %zu bytes overran the %zu-byte scratch buffer\n", par.ebi.size, kScratchBytes);
+        ASSERT_FALSE("JIT block overran its scratch buffer");
+    }
+    if (!par.ebi.fastmem_patch_info.empty()) {
+        ++g_par_other;
+        ScratchPut(par.buf);
+        par.buf = nullptr;
+    }
+}
+
+// Second half, under space_mutex (GetOrEmit has re-checked Get, may_emit and the requester's TaskPagePrivate, and
+// holds a JitWriteScope). Same checks and install as InstallCached plus the epoch; FinishBlock links it exactly like
+// a fresh block (helper relocations, outgoing links, icache flush before it is published, incoming relinks).
+CodePtr AddressSpace::ParInstall(IR::LocationDescriptor descriptor, ParBlock& par, bool* no_mem) {
+    if (emit_epoch.load(std::memory_order_relaxed) != par.epoch) {
+        ++g_par_stale;
+        return nullptr;
+    }
+    const u32 pc = static_cast<u32>(par.desc);
+    if (SpansIntoHooked(pc, static_cast<u32>(par.end_desc))) {
+        ++g_par_hooked;  // (an epoch change covers this; belt and braces)
+        return nullptr;
+    }
+    const size_t size = par.ebi.size;
+    const size_t need = size + 16;
+    if (GetRemainingSize() < need) {
+#ifdef OAKNUT_DUAL_MAP
+        const size_t tail = GetRemainingSize();
+        if (!AddChunk(need + 8192)) {
+            *no_mem = true;  // as Emit: no code memory (or the shared space at its cap)
+            return nullptr;
+        }
+        g_tail_waste += tail;
+#else
+        return nullptr;  // the locked path clears the cache
+#endif
+    }
+
+    UnprotectCodeMemory();
+    while ((code.xptr<std::uintptr_t>() & 15) != par.align) {
+        code.NOP();
+    }
+    EmittedBlockInfo block_info;
+    block_info.entry_point = code.xptr<CodePtr>();
+    block_info.size = size;
+    const u32* const src = reinterpret_cast<const u32*>(reinterpret_cast<const std::byte*>(par.buf) + par.align);
+
+    if (ParEmitMode() == 2) {
+        // Verify: translate again here, as the locked path would (at this very address), and compare before linking.
+        IR::Block again = GenerateIR(descriptor);
+        if (again.size() * 128 + 2048 + 16 <= kScratchBytes) {
+            u32* const vb = ScratchGet();
+            oaknut::CodeGenerator vc{vb, reinterpret_cast<u32*>(block_info.entry_point - par.align)};
+            vc.set_offset(par.align);
+            const EmittedBlockInfo e2 = EmitArm64(vc, std::move(again), GetEmitConfig(), fastmem_manager);
+            bool same = e2.size == size && std::memcmp(reinterpret_cast<const std::byte*>(vb) + par.align, src, size) == 0 &&
+                        e2.relocations.size() == par.ebi.relocations.size() && e2.block_relocations.size() == par.ebi.block_relocations.size();
+            for (size_t i = 0; same && i < e2.relocations.size(); i++) {
+                same = e2.relocations[i].code_offset == par.ebi.relocations[i].code_offset && e2.relocations[i].target == par.ebi.relocations[i].target;
+            }
+            for (size_t i = 0; same && i < e2.block_relocations.size(); i++) {
+                const auto& a = e2.block_relocations[i];
+                const auto& b = par.ebi.block_relocations[i];
+                same = a.target == b.target && a.code_offset == b.code_offset && a.type == b.type;
+            }
+            same = same && e2.pcache_ok == par.ebi.pcache_ok && e2.fastmem_patch_info.empty();
+            const unsigned long long n = same ? ++g_par_vsame : ++g_par_vdiff;
+            if (!same && n <= 20) {
+                std::fprintf(stderr, "[jit] par-emit verify: block %llx DIFFERENT (size %zu vs %zu, align %u, at %p)\n",
+                             (unsigned long long)par.desc, e2.size, size, par.align, (void*)block_info.entry_point);
+            }
+            if (((g_par_vsame + g_par_vdiff) & 0xffff) == 0) {
+                std::fprintf(stderr, "[jit] par-emit verify: %llu same, %llu DIFFERENT\n", g_par_vsame.load(), g_par_vdiff.load());
+            }
+            ScratchPut(vb);
+        }
+    }
+
+    std::memcpy(code.wptr<u32*>(), src, size);
+    code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(size));
+    next_align.store(static_cast<u32>(code.xptr<std::uintptr_t>() & 15), std::memory_order_relaxed);
+    block_info.relocations = std::move(par.ebi.relocations);
+    block_info.block_relocations = std::move(par.ebi.block_relocations);
+    block_info.pcache_ok = par.ebi.pcache_ok;
+    FinishBlock(block_info, descriptor, &t_defer_sites);
+    RegisterCachedBlock(par.desc, par.end_desc);  // A32: block_ranges, as RegisterNewBasicBlock
+
+    if (auto* const rec = dynarmic_pcache_record; rec && par.hash && block_info.pcache_ok) {
+        std::vector<DynarmicPcacheReloc> rel;
+        std::vector<DynarmicPcacheLink> lnk;
+        rel.reserve(block_info.relocations.size());
+        lnk.reserve(block_info.block_relocations.size());
+        for (const auto& r : block_info.relocations) {
+            rel.push_back({static_cast<u32>(r.code_offset), static_cast<u32>(r.target)});
+        }
+        for (const auto& l : block_info.block_relocations) {
+            lnk.push_back({l.target.Value(), l.code_offset, static_cast<u32>(l.type)});
+        }
+        const DynarmicPcacheBlock b{par.desc, par.end_desc, par.hash, reinterpret_cast<const uint8_t*>(block_info.entry_point),
+                                    static_cast<u32>(block_info.size), static_cast<u32>(reinterpret_cast<u64>(block_info.entry_point) & 15),
+                                    rel.data(), static_cast<u32>(rel.size()), lnk.data(), static_cast<u32>(lnk.size())};
+        rec(PcacheRole(), &b);
+    }
+    const unsigned long long n = ++g_par_installs;
+    if (JitStatsOn() && (n & 0xffff) == 0) {
+        std::fprintf(stderr, "[jit] par emit: %llu installed, %llu dropped (dup), %llu waits, %llu retranslated (epoch %llu, hooked %llu), locked path: %llu big, %llu other; %zu scratch buffers\n",
+                     n, g_par_dup.load(), g_par_waits.load(), g_par_stale.load() + g_par_hooked.load(), g_par_stale.load(), g_par_hooked.load(), g_par_big.load(), g_par_other.load(), g_scratch_count.load());
+    }
+    return block_info.entry_point;
 }
 
 // Purplish pcache: a cached block (dynarmic_pcache_find, guest code verified by hash) copied in at the same
@@ -1370,7 +1673,7 @@ void AddressSpace::LinkBlockLink(const CodePtr site, const CodePtr target_ptr, c
     }
 }
 
-void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
+void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, std::vector<CodePtr>* defer_sites) {
     if (target_ptr && !LinkAllowed(target_descriptor)) {
         return;  // Purplish: a hooked page (shared space): its sites stay unlinked (MarkHookedPage unlinked them)
     }
@@ -1384,7 +1687,11 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
         // Purplish: MoveToScratch1 only rewrites the data literal its LDR reads (data side, release
         // store): no instruction bytes change, so no icache flush. Only a Branch site needs one.
         if (s.type == BlockRelocationType::Branch) {
-            mem.invalidate(reinterpret_cast<u32*>(s.site), 4);
+            if (defer_sites && target_ptr) {
+                defer_sites->push_back(s.site);  // NOP -> B new block: the NOP form stays correct until flushed
+            } else {
+                mem.invalidate(reinterpret_cast<u32*>(s.site), 4);
+            }
         }
     }
 }

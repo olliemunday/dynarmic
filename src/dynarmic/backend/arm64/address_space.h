@@ -108,11 +108,19 @@ public:
     // Test only (IOSUSER_JIT_STRESS_SITEDROP): drop one of the blocks sites were recently filled with.
     static unsigned StressSiteDropEvery();
     void StressSiteDrop(unsigned pick);
+    // Test only (IOSUSER_JIT_STRESS_HOOK=n): every n-th dispatcher lookup on a thread marks the next guest page hooked
+    // in the shared-cache space (A32 MarkHookedPage; no task's page goes private, so guest behaviour is unchanged):
+    // races hooked pages with translations in flight.
+    static unsigned StressHookEvery();
+    virtual void StressMarkHooked(u32 /*addr*/) {}
     std::array<u64, 64> recent_site_targets{};  // under space_mutex
     size_t recent_site_n = 0;
     // Perf hook: report this thread's pending lookup counts (hook kind 6) if at least `min` lookups.
     static void FlushLookupCounts(u32 min);
     static bool LookupCacheOn();
+    // Purplish: parallel translation (PURPLISH_JIT_PAR_EMIT / IOSUSER_JIT_PAR_EMIT): 0 = off (every miss translates
+    // under space_mutex), 1 = on (default), 2 = on and verify each block against a fresh translation at its address.
+    static int ParEmitMode();
     AddressSpace* sc_space = nullptr;
     u32 sc_lo = 0;
     u32 sc_hi = 0;
@@ -170,6 +178,13 @@ public:
     bool SpansIntoHooked(u32 pc, u32 end_pc) const;
 
     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+
+    // Purplish parallel translation: bumped (under space_mutex) by every event that may change what a translation
+    // of this space would read or may reuse its code memory: InvalidateBasicBlocks (every guest code invalidation,
+    // even one that drops nothing), MarkHookedPage, ClearCache, TryReclaim. A block translated outside space_mutex
+    // is installed only if the epoch it read before its first guest code read is still current.
+    std::atomic<u64> emit_epoch{0};
+    void BumpEmitEpoch() { emit_epoch.fetch_add(1, std::memory_order_seq_cst); }
 
     void ClearCache();
     size_t UsedBytes() const;
@@ -256,8 +271,33 @@ protected:
     // CodeGenerator writing through the writable view of the chunk that contains executable address xp.
     oaknut::CodeGenerator MakeCodeGeneratorAt(CodePtr xp);
     EmittedBlockInfo Emit(IR::Block ir_block);
+    // Purplish parallel translation (GetOrEmit): GenerateIR + EmitArm64 into a scratch buffer outside space_mutex,
+    // then (under it) copied in at the same alignment mod 16, relocated and linked like an InstallCached block.
+    // Only spaces whose blocks need nothing but the copy (A32 without fastmem) take this path.
+    virtual bool ParEmitAllowed() const { return false; }
+    struct ParBlock {
+        u32* buf = nullptr;  // scratch (ScratchGet), 16-byte aligned; the code starts at byte `align`
+        u32 align = 0;
+        u64 epoch = 0;
+        u64 desc = 0, end_desc = 0;
+        u64 hash = 0;  // pcache record: GuestHash taken right after GenerateIR (0 = none)
+        bool interp = false;
+        EmittedBlockInfo ebi;  // entry_point in the scratch buffer
+        ~ParBlock();
+    };
+    // Outside space_mutex. Leaves par.buf null when the block must take the locked path.
+    void ParTranslate(IR::LocationDescriptor descriptor, ParBlock& par);
+    // Under space_mutex (and a JitWriteScope). nullptr: take the locked path, or (*no_mem) no code memory.
+    CodePtr ParInstall(IR::LocationDescriptor descriptor, ParBlock& par, bool* no_mem);
+    std::atomic<u32> next_align{0};  // where the next block will start mod 16 (a guess for ParTranslate)
+    // Blocks being translated outside the lock (descriptor + 1, 0 = free), so a second thread that misses the same
+    // block waits for it instead of translating it again. A slot taken by another block is no reason to wait.
+    static constexpr unsigned kInflightBits = 6;
+    std::array<std::atomic<u64>, size_t(1) << kInflightBits> inflight{};
     // Purplish persistent block cache (pcache.h): shared tail of Emit and InstallCached (tables, links, icache).
-    void FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location);
+    // defer_sites (Purplish parallel translation): Branch sites relinked to the new block are appended there for
+    // the caller to flush from the icache after releasing space_mutex (the unlinked form is still valid).
+    void FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescriptor location, std::vector<CodePtr>* defer_sites = nullptr);
     // A cached block for descriptor (hook dynarmic_pcache_find) copied in and linked; nullptr if none / no room.
     CodePtr InstallCached(IR::LocationDescriptor descriptor);
     // Hash of the guest code a block [desc, end_desc) was translated from; 0 = this space does not cache.
@@ -265,7 +305,7 @@ protected:
     virtual void RegisterCachedBlock(u64 /*desc*/, u64 /*end_desc*/) {}
     void Link(EmittedBlockInfo& block);
     void LinkBlockLink(CodePtr site, CodePtr target_ptr, BlockRelocationType type);
-    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr, std::vector<CodePtr>* defer_sites = nullptr);
 
     FakeCall FastmemCallback(u64 host_pc);
 

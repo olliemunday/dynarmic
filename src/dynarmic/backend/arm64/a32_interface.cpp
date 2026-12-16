@@ -432,3 +432,11 @@ void Jit::DumpDisassembly() const {
 }
 
 }  // namespace Dynarmic::A32
+
+// Purplish pcprof: guest PC / LR / upper descriptor from an A32JitState pointer (X28 while in JIT code).
+extern "C" void dynarmic_a32_state_peek(const void* state, unsigned* pc, unsigned* lr, unsigned* upper) {
+    const auto* s = static_cast<const Dynarmic::Backend::Arm64::A32JitState*>(state);
+    *pc = s->regs[15];
+    *lr = s->regs[14];
+    *upper = s->upper_location_descriptor;
+}

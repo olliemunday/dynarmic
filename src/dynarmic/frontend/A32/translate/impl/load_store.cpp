@@ -94,7 +94,7 @@ bool TranslatorVisitor::arm_LDR_imm(Cond cond, bool P, bool U, bool W, Reg n, Re
     }
 
     ASSERT_MSG(!(!P && W), "T form of instruction unimplemented");
-    if ((!P || W) && n == t) {
+    if ((!P || W) && n == t && !(!P && !W && imm12.ZeroExtend() == 0)) {
         return UnpredictableInstruction();
     }
 
@@ -181,7 +181,7 @@ bool TranslatorVisitor::arm_LDRB_imm(Cond cond, bool P, bool U, bool W, Reg n, R
     }
 
     ASSERT_MSG(!(!P && W), "T form of instruction unimplemented");
-    if ((!P || W) && n == t) {
+    if ((!P || W) && n == t && !(!P && !W && imm12.ZeroExtend() == 0)) {
         return UnpredictableInstruction();
     }
 
@@ -379,7 +379,7 @@ bool TranslatorVisitor::arm_LDRH_imm(Cond cond, bool P, bool U, bool W, Reg n, R
     }
 
     ASSERT_MSG(!(!P && W), "T form of instruction unimplemented");
-    if ((!P || W) && n == t) {
+    if ((!P || W) && n == t && !(!P && !W && imm8a.ZeroExtend() == 0 && imm8b.ZeroExtend() == 0)) {
         return UnpredictableInstruction();
     }
 
@@ -453,7 +453,7 @@ bool TranslatorVisitor::arm_LDRSB_imm(Cond cond, bool P, bool U, bool W, Reg n, 
     }
 
     ASSERT_MSG(!(!P && W), "T form of instruction unimplemented");
-    if ((!P || W) && n == t) {
+    if ((!P || W) && n == t && !(!P && !W && imm8a.ZeroExtend() == 0 && imm8b.ZeroExtend() == 0)) {
         return UnpredictableInstruction();
     }
 
@@ -526,7 +526,7 @@ bool TranslatorVisitor::arm_LDRSH_imm(Cond cond, bool P, bool U, bool W, Reg n, 
     }
 
     ASSERT_MSG(!(!P && W), "T form of instruction unimplemented");
-    if ((!P || W) && n == t) {
+    if ((!P || W) && n == t && !(!P && !W && imm8a.ZeroExtend() == 0 && imm8b.ZeroExtend() == 0)) {
         return UnpredictableInstruction();
     }
 
@@ -574,7 +574,7 @@ bool TranslatorVisitor::arm_LDRSH_reg(Cond cond, bool P, bool U, bool W, Reg n, 
 // STR <Rt>, [<Rn>, #+/-<imm>]{!}
 // STR <Rt>, [<Rn>], #+/-<imm>
 bool TranslatorVisitor::arm_STR_imm(Cond cond, bool P, bool U, bool W, Reg n, Reg t, Imm<12> imm12) {
-    if ((!P || W) && (n == Reg::PC || n == t)) {
+    if ((!P || W) && (n == Reg::PC || (n == t && !(!P && !W && imm12.ZeroExtend() == 0)))) {
         return UnpredictableInstruction();
     }
 
@@ -616,7 +616,7 @@ bool TranslatorVisitor::arm_STRB_imm(Cond cond, bool P, bool U, bool W, Reg n, R
         return UnpredictableInstruction();
     }
 
-    if ((!P || W) && (n == Reg::PC || n == t)) {
+    if ((!P || W) && (n == Reg::PC || (n == t && !(!P && !W && imm12.ZeroExtend() == 0)))) {
         return UnpredictableInstruction();
     }
 
@@ -733,7 +733,7 @@ bool TranslatorVisitor::arm_STRH_imm(Cond cond, bool P, bool U, bool W, Reg n, R
         return UnpredictableInstruction();
     }
 
-    if ((!P || W) && (n == Reg::PC || n == t)) {
+    if ((!P || W) && (n == Reg::PC || (n == t && !(!P && !W && imm8a.ZeroExtend() == 0 && imm8b.ZeroExtend() == 0)))) {
         return UnpredictableInstruction();
     }
 

@@ -494,6 +494,18 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
     }
 }
 
+oaknut::XReg RegAlloc::ScratchGpr() {
+    const int index = AllocateRegister(gprs, gpr_order);
+    SpillGpr(index);
+    gprs[index].SetupScratchLocation();
+    return oaknut::XReg{index};
+}
+
+void RegAlloc::FreeScratchGpr(oaknut::XReg reg) {
+    ASSERT(gprs[reg.index()].realized && gprs[reg.index()].values.empty());
+    gprs[reg.index()].realized = false;
+}
+
 void RegAlloc::SpillFlags() {
     ASSERT(!flags.locked && !flags.realized);
     if (flags.values.empty()) {

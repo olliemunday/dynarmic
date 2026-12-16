@@ -283,6 +283,11 @@ public:
 
     void ReadWriteFlags(Argument& read, IR::Inst* write);
     void SpillFlags();
+
+    // Purplish: a GPR free for the current IR instruction only (its value, if any, is spilled). Take it after the
+    // instruction's arguments are realized; give it back with FreeScratchGpr before the instruction ends.
+    oaknut::XReg ScratchGpr();
+    void FreeScratchGpr(oaknut::XReg reg);
     void SpillAll();
 
     template<typename... Ts>

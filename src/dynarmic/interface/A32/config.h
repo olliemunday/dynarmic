@@ -200,6 +200,13 @@ struct UserConfig {
     /// callbacks.
     bool recompile_on_exclusive_fastmem_failure = true;
 
+    /// Purplish (arm64 backend, page-table mode): LDREX/STREX inline against the fast global_monitor (its
+    /// reservation of processor_id, which processor_id_fn must also return on the Jit's own thread) instead of
+    /// calling out; unusual cases (unaligned, unmapped, no-write page, odd bucket version) still call out.
+    bool inline_exclusive_access = false;
+    /// Host has FEAT_LSE (CASAL); false: LDAXR/STLXR loops (ARMv8.0, e.g. A11).
+    bool inline_exclusive_lse = false;
+
     // Coprocessors
     std::array<std::shared_ptr<Coprocessor>, 16> coprocessors{};
 

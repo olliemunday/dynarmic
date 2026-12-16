@@ -431,6 +431,7 @@ protected:
         void* page_table_slow_path = nullptr;
         void* return_to_dispatcher_set_pc = nullptr;
         void* fast_dispatch_fill = nullptr;  // Purplish: A32 only (FillDispatchSite)
+        void* exclusive_slow_path = nullptr;  // Purplish: A32 inline exclusives' call-out
     } prelude_info;
 
     struct Chunk {

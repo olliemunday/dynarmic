@@ -22,6 +22,7 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+#include "dynarmic/interface/exclusive_monitor.h"
 
 namespace Dynarmic::Backend::Arm64 {
 
@@ -604,6 +605,263 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
     code.l(*end);
 }
 
+// Purplish inline exclusives (EmitConfig::state_excl_offset; A32, page-table mode, fast ExclusiveMonitor). Same
+// protocol as ExclusiveMonitor::ReadAndMarkAt / DoExclusiveOperationAt, on the same reservation (A32JitState::excl_res)
+// and buckets, so an inline LDREX pairs with a called-out STREX and the other way round:
+//   LDREX: exclusive_state = 1; version = LDAR bucket (odd: call out, which spins); value = plain load;
+//          reservation = {address, version, bucket, value}.
+//   STREX: exclusive_state 0: fail; else clear it; reservation address != address or odd version: fail;
+//          bucket CAS version -> version + 1 (acq_rel; fails if any STREX hit the bucket since our LDREX: fail);
+//          memory CAS saved value -> new value (seq_cst); bucket = version + 2 (release); status = !CAS.
+// Not naturally aligned, out of the page table, unmapped or (store) NOWRITE: call out (exclusive_slow_path), which runs
+// the monitor operation through the memory callbacks exactly as before (faults, copy-on-write break). Host atomics are
+// CASAL with FEAT_LSE (EmitConfig::excl_lse), else LDAXR/STLXR loops, as the compiler emits for the C++ atomics.
+// Uses Xscratch0-2 (x16, x17, x30), one scratch GPR and the result register as temporaries. The address register's
+// upper half is not assumed clear (the page table is silently mirrored): only its low 32 bits are hashed, stored and
+// compared, as the callbacks see them.
+bool UseInlineExclusive(EmitContext& ctx, size_t bitsize, IR::Inst* inst) {
+    return ctx.conf.state_excl_offset != 0 && ctx.conf.page_table_pointer != 0 && bitsize <= 64 && !IsOrdered(inst->GetArg(inst->NumArgs() - 1).GetAccType());
+}
+
+constexpr u32 ExclusiveSel(size_t bitsize, bool is_store) {
+    return (is_store ? 1u : 0u) | ((bitsize == 8 ? 0u : bitsize == 16 ? 1u : bitsize == 32 ? 2u : 3u) << 1);
+}
+
+// Xout = host address of Xaddr for an exclusive access, or to the fallback. Uses Xscratch0 and Xscratch1.
+template<size_t bitsize>
+void EmitExclusiveHostAddress(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, oaknut::XReg Xout, const SharedLabel& fallback, bool is_store) {
+    const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
+    const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
+
+    if constexpr (bitsize > 8) {
+        code.TST(Xaddr, bitsize / 8 - 1);
+        code.B(NE, *fallback);
+    }
+    if (ctx.conf.silently_mirror_page_table || unused_top_bits == 0) {
+        code.UBFX(Xscratch0, Xaddr, page_bits, valid_page_index_bits);
+    } else {
+        code.LSR(Xscratch0, Xaddr, page_bits);
+        code.TST(Xscratch0, u64(~u64(0)) << valid_page_index_bits);
+        code.B(NE, *fallback);
+    }
+    code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
+    if (is_store && ctx.conf.page_table_pointer_mask_bits != 0) {
+        code.TBNZ(Xscratch0, 0, *fallback);
+        ctx.short_deferred_pending = true;
+    }
+    if (ctx.conf.page_table_pointer_mask_bits != 0) {
+        code.AND(Xscratch0, Xscratch0, u64(~u64(0)) << ctx.conf.page_table_pointer_mask_bits);
+    }
+    code.CBZ(Xscratch0, *fallback);
+    if (ctx.conf.absolute_offset_page_table) {
+        code.ADD(Xout, Xscratch0, oaknut::RReg{Xaddr.toW()}, oaknut::AddSubExt::UXTW);
+    } else {
+        code.AND(Xscratch1, Xaddr, page_mask);
+        code.ADD(Xout, Xscratch0, Xscratch1);
+    }
+}
+
+template<size_t bitsize>
+void InlineEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+    auto Rvalue = ctx.reg_alloc.WriteReg<std::max<std::size_t>(bitsize, 32)>(inst);
+    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
+    ctx.reg_alloc.SpillFlags();
+    RegAlloc::Realize(Xaddr, Rvalue);
+    const oaknut::XReg Xbucket = ctx.reg_alloc.ScratchGpr();
+    const oaknut::XReg Xvalue{Rvalue->index()};
+    const size_t off = ctx.conf.state_excl_offset;
+    ASSERT(off % 8 == 0 && off + 8 <= 504);
+
+    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+    code.MOV(Wscratch0, 1);
+    code.STRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
+    EmitExclusiveHostAddress<bitsize>(code, ctx, *Xaddr, Xscratch2, fallback, false);
+    // ExclusiveMonitor::BucketFor: buckets + (((address >> 2) * mul) >> (64 - BUCKET_BITS)) * sizeof(Bucket).
+    static_assert(sizeof(ExclusiveMonitor::Bucket) == 64);
+    code.LDP(Xscratch0, Xscratch1, Xstate, off + 8);
+    code.UBFX(Xbucket, *Xaddr, 2, 30);
+    code.MUL(Xbucket, Xbucket, Xscratch1);
+    code.LSR(Xbucket, Xbucket, 64 - ExclusiveMonitor::BUCKET_BITS);
+    code.ADD(Xbucket, Xscratch0, Xbucket, LSL, 6);
+    code.LDAR(Xscratch1, Xbucket);
+    code.TBNZ(Xscratch1, 0, *fallback);
+    ctx.short_deferred_pending = true;
+    switch (bitsize) {
+    case 8:
+        code.LDRB(Xvalue.toW(), Xscratch2);
+        break;
+    case 16:
+        code.LDRH(Xvalue.toW(), Xscratch2);
+        break;
+    case 32:
+        code.LDR(Xvalue.toW(), Xscratch2);
+        break;
+    case 64:
+        code.LDR(Xvalue, Xscratch2);
+        break;
+    }
+    static_assert(offsetof(ExclusiveMonitor::Reservation, address) == 0 && offsetof(ExclusiveMonitor::Reservation, version) == 8);
+    static_assert(offsetof(ExclusiveMonitor::Reservation, bucket) == 16 && offsetof(ExclusiveMonitor::Reservation, value) == 24);
+    code.LDR(Xscratch0, Xstate, off);
+    code.MOV(Xscratch2.toW(), Xaddr->toW());  // zero-extended address
+    code.STP(Xscratch2, Xscratch1, Xscratch0, 0);
+    code.STP(Xbucket, Xvalue, Xscratch0, 16);
+    ctx.reg_alloc.FreeScratchGpr(Xbucket);
+
+    ctx.deferred_emits.emplace_back([&code, &ctx, Xaddr = *Xaddr, Xvalue, fallback, end, fp] {
+        code.l(*fallback);
+        SlowPathFpBeforeCall(code, fp);
+        code.MOV(Xscratch0, Xaddr);
+        EmitRelocation(code, ctx, LinkTarget::ExclusiveSlowPath);
+        code.dw(ExclusiveSel(bitsize, false));
+        code.MOV(Xvalue, Xscratch0);
+        SlowPathFpAfterCall(code, fp);
+        code.B(*end);
+    });
+
+    code.l(*end);
+}
+
+template<size_t bitsize>
+void InlineEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
+    auto Rnew = ctx.reg_alloc.ReadReg<std::max<std::size_t>(bitsize, 32)>(args[2]);
+    auto Wstatus = ctx.reg_alloc.WriteW(inst);
+    const SlowPathFpState fp = CaptureSlowPathFp(ctx);
+    ctx.reg_alloc.SpillFlags();
+    RegAlloc::Realize(Xaddr, Rnew, Wstatus);
+    const oaknut::XReg Xt = ctx.reg_alloc.ScratchGpr();
+    const oaknut::XReg Xs{Wstatus->index()};
+    const oaknut::XReg Xnew{Rnew->index()};
+    const size_t off = ctx.conf.state_excl_offset;
+    ASSERT(off % 8 == 0 && off + 8 <= 504);
+
+    // Width of the guest access: W registers below 64 bits (8/16-bit values are zero-extended in the reservation,
+    // and LDAXRB/H and CASALB/H return them zero-extended).
+    const auto R = [](oaknut::XReg x) {
+        if constexpr (bitsize == 64) {
+            return x;
+        } else {
+            return x.toW();
+        }
+    };
+
+    SharedLabel fallback = GenSharedLabel(), fail = GenSharedLabel(), end = GenSharedLabel();
+
+    code.LDRB(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
+    code.CBZ(Wscratch0, *fail);
+    code.STRB(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
+    EmitExclusiveHostAddress<bitsize>(code, ctx, *Xaddr, Xscratch2, fallback, true);
+    code.LDR(Xt, Xstate, off);
+    code.LDP(Xscratch0, Xscratch1, Xt, 0);  // reservation address, version
+    code.CMP(Xscratch0, oaknut::RReg{Xaddr->toW()}, oaknut::AddSubExt::UXTW);
+    code.B(NE, *fail);
+    code.TBNZ(Xscratch1, 0, *fail);
+    ctx.short_deferred_pending = true;
+    code.LDR(Xscratch0, Xt, 16);  // bucket
+
+    if (ctx.conf.excl_lse) {
+        code.ADD(Xs, Xscratch1, 1);
+        code.CASAL(Xscratch1, Xs, Xscratch0);  // bucket: version -> version + 1
+        code.ADD(Xscratch1, Xscratch1, 1);
+        code.CMP(Xscratch1, Xs);
+        code.B(NE, *fail);
+        code.LDR(Xt, Xt, 24);  // saved value
+        code.MOV(Xscratch1, Xt);
+        switch (bitsize) {
+        case 8:
+            code.CASALB(Wscratch1, Xnew.toW(), Xscratch2);
+            break;
+        case 16:
+            code.CASALH(Wscratch1, Xnew.toW(), Xscratch2);
+            break;
+        case 32:
+            code.CASAL(Wscratch1, Xnew.toW(), Xscratch2);
+            break;
+        case 64:
+            code.CASAL(Xscratch1, Xnew, Xscratch2);
+            break;
+        }
+        code.CMP(R(Xscratch1), R(Xt));
+        code.ADD(Xscratch1, Xs, 1);
+        code.STLR(Xscratch1, Xscratch0);  // bucket: version + 2
+        code.CSET(*Wstatus, NE);
+    } else {
+        oaknut::Label r1, r2, d2;
+        code.LDR(Xt, Xt, 24);  // saved value
+        code.l(r1);
+        code.LDR(Xscratch1, Xstate, off);
+        code.LDR(Xscratch1, Xscratch1, 8);  // version
+        code.LDAXR(Xs, Xscratch0);
+        code.CMP(Xs, Xscratch1);
+        code.B(NE, *fail);
+        code.ADD(Xs, Xs, 1);
+        code.STLXR(Wscratch1, Xs, Xscratch0);
+        code.CBNZ(Wscratch1, r1);
+        code.l(r2);
+        switch (bitsize) {
+        case 8:
+            code.LDAXRB(Wscratch1, Xscratch2);
+            break;
+        case 16:
+            code.LDAXRH(Wscratch1, Xscratch2);
+            break;
+        case 32:
+            code.LDAXR(Wscratch1, Xscratch2);
+            break;
+        case 64:
+            code.LDAXR(Xscratch1, Xscratch2);
+            break;
+        }
+        code.CMP(R(Xscratch1), R(Xt));
+        code.B(NE, d2);
+        switch (bitsize) {
+        case 8:
+            code.STLXRB(*Wstatus, Xnew.toW(), Xscratch2);
+            break;
+        case 16:
+            code.STLXRH(*Wstatus, Xnew.toW(), Xscratch2);
+            break;
+        case 32:
+            code.STLXR(*Wstatus, Xnew.toW(), Xscratch2);
+            break;
+        case 64:
+            code.STLXR(*Wstatus, Xnew, Xscratch2);
+            break;
+        }
+        code.CBNZ(*Wstatus, r2);
+        code.l(d2);
+        code.CSET(*Wstatus, NE);
+        code.LDR(Xscratch1, Xscratch0);  // held by us: version + 1
+        code.ADD(Xscratch1, Xscratch1, 1);
+        code.STLR(Xscratch1, Xscratch0);  // bucket: version + 2
+    }
+    ctx.reg_alloc.FreeScratchGpr(Xt);
+
+    ctx.deferred_emits.emplace_back([&code, Wstatus = *Wstatus, fail, end] {
+        code.l(*fail);
+        code.MOV(Wstatus, 1);
+        code.B(*end);
+    });
+    ctx.deferred_emits.emplace_back([&code, &ctx, Xaddr = *Xaddr, Xnew, Wstatus = *Wstatus, fallback, end, fp] {
+        code.l(*fallback);
+        SlowPathFpBeforeCall(code, fp);
+        code.MOV(Xscratch0, Xaddr);
+        code.MOV(Xscratch1, Xnew);
+        EmitRelocation(code, ctx, LinkTarget::ExclusiveSlowPath);
+        code.dw(ExclusiveSel(bitsize, true));
+        code.MOV(Wstatus, Wscratch0);
+        SlowPathFpAfterCall(code, fp);
+        code.B(*end);
+    });
+
+    code.l(*end);
+}
+
 std::optional<DoNotFastmemMarker> ShouldFastmem(EmitContext& ctx, IR::Inst* inst) {
     if (!ctx.conf.fastmem_pointer || !ctx.fastmem.SupportsFastmem()) {
         return std::nullopt;
@@ -760,6 +1018,12 @@ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
 
 template<size_t bitsize>
 void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize <= 64) {
+        if (UseInlineExclusive(ctx, bitsize, inst)) {
+            InlineEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
+            return;
+        }
+    }
     CallbackOnlyEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
 }
 
@@ -776,6 +1040,12 @@ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* in
 
 template<size_t bitsize>
 void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize <= 64) {
+        if (UseInlineExclusive(ctx, bitsize, inst)) {
+            InlineEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
+            return;
+        }
+    }
     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
 }
 

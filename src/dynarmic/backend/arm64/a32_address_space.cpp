@@ -348,6 +348,60 @@ void A32AddressSpace::EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_ru
         code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
     }
 
+    // Purplish inline exclusives' call-out (emit_arm64_memory.cpp): `BL exclusive_slow_path; .word sel` with
+    // Xscratch0 = address, Xscratch1 = value to store; sel bit 0 = store, bits 1-2 = log2(bytes). Runs today's
+    // monitor operation on this thread's reservation (A32JitState::excl_res) through the memory callbacks and
+    // returns the value read / the STREX status in Xscratch0, past the sel word. Caller-saved registers are kept.
+    if (InlineExclusives()) {
+        pi.exclusive_slow_path = code.xptr<void*>();
+        oaknut::Label l_conf, l_fn;
+
+        ABI_PushRegisters(code, ABI_CALLER_SAVE, 0);
+        code.LDR(W4, X30);
+        code.LDR(X0, l_conf);
+        code.MOV(X1, Xstate);
+        code.MOV(X2, Xscratch0);
+        code.MOV(X3, Xscratch1);
+        code.LDR(Xscratch0, l_fn);
+        code.BLR(Xscratch0);
+        code.MOV(Xscratch0, X0);
+        ABI_PopRegisters(code, ABI_CALLER_SAVE, 0);
+        code.ADD(X30, X30, 4);
+        code.RET();
+
+        const auto fn = [](const A32::UserConfig& c, A32JitState& st, u64 vaddr64, u64 value, u32 sel) -> u64 {
+            ExclusiveMonitor& mon = *c.global_monitor;
+            auto& r = *static_cast<ExclusiveMonitor::Reservation*>(st.excl_res);
+            A32::UserCallbacks* const cb = c.callbacks;
+            const u32 vaddr = static_cast<u32>(vaddr64);
+            switch (sel) {
+            case 0:
+                return mon.ReadAndMarkAt<u8>(r, vaddr, [&] { return cb->MemoryRead8(vaddr); });
+            case 2:
+                return mon.ReadAndMarkAt<u16>(r, vaddr, [&] { return cb->MemoryRead16(vaddr); });
+            case 4:
+                return mon.ReadAndMarkAt<u32>(r, vaddr, [&] { return cb->MemoryRead32(vaddr); });
+            case 6:
+                return mon.ReadAndMarkAt<u64>(r, vaddr, [&] { return cb->MemoryRead64(vaddr); });
+            case 1:
+                return mon.DoExclusiveOperationAt<u8>(r, vaddr, [&](u8 e) { return cb->MemoryWriteExclusive8(vaddr, static_cast<u8>(value), e); }) ? 0 : 1;
+            case 3:
+                return mon.DoExclusiveOperationAt<u16>(r, vaddr, [&](u16 e) { return cb->MemoryWriteExclusive16(vaddr, static_cast<u16>(value), e); }) ? 0 : 1;
+            case 5:
+                return mon.DoExclusiveOperationAt<u32>(r, vaddr, [&](u32 e) { return cb->MemoryWriteExclusive32(vaddr, static_cast<u32>(value), e); }) ? 0 : 1;
+            case 7:
+                return mon.DoExclusiveOperationAt<u64>(r, vaddr, [&](u64 e) { return cb->MemoryWriteExclusive64(vaddr, value, e); }) ? 0 : 1;
+            }
+            UNREACHABLE();
+        };
+
+        code.align(8);
+        code.l(l_conf);
+        code.dx(mcl::bit_cast<u64>(&conf));
+        code.l(l_fn);
+        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+    }
+
     pi.return_from_run_code = code.xptr<void*>();
     {
         code.l(return_from_run_code);
@@ -600,6 +654,9 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
         .very_verbose_debugging_output = conf.very_verbose_debugging_output,
 
         .compact_stubs = true,
+
+        .state_excl_offset = InlineExclusives() ? offsetof(A32JitState, excl_res) : 0,
+        .excl_lse = conf.inline_exclusive_lse,
     };
 }
 
@@ -625,6 +682,7 @@ u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
         (conf.define_unpredictable_behaviour ? 128u : 0u) | (conf.hook_hint_instructions ? 256u : 0u) |
         (conf.hook_isb ? 512u : 0u) | (conf.wall_clock_cntpct ? 1024u : 0u) | (conf.always_little_endian ? 2048u : 0u) |
         (conf.fastmem_exclusive_access ? 4096u : 0u) | (conf.very_verbose_debugging_output ? 8192u : 0u));
+    mix(InlineExclusives() ? (conf.inline_exclusive_lse ? 0x45584c53ull : 0x45584c30ull) : 0);  // Purplish: inline LDREX/STREX
     mix(FpsrManager::LazyOn() ? 0x46504c415a59ull : 0);  // Purplish: lazy standard FPCR / FPSR changes emitted code
     mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
     for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {

@@ -18,6 +18,7 @@
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/interface/A32/a32.h"
+#include "dynarmic/interface/exclusive_monitor.h"
 
 #include <cstdlib>
 static bool SharedXlink() {
@@ -48,6 +49,18 @@ struct Jit::Impl final {
             , core(conf) {
         current_address_space.shared_space_users++;
         current_state.page_table = conf.page_table;
+        SetupInlineExclusives();
+    }
+
+    // Purplish: the state fields the inline LDREX/STREX read (A32AddressSpace::InlineExclusives decides whether
+    // they are emitted; with them off the fields are unused).
+    void SetupInlineExclusives() {
+        if (!conf.global_monitor || !conf.global_monitor->IsFast()) {
+            return;
+        }
+        current_state.excl_res = conf.global_monitor->ReservationOf(conf.processor_id);
+        current_state.excl_buckets = conf.global_monitor->BucketBase();
+        current_state.excl_hash_mul = ExclusiveMonitor::BUCKET_HASH_MUL;
     }
 
     ~Impl() {
@@ -184,6 +197,7 @@ struct Jit::Impl final {
         LookupCache* const lc = current_state.lookup_cache;  // owned here, survives the reset
         current_state = {};
         current_state.lookup_cache = lc;
+        SetupInlineExclusives();
     }
 
     void HaltExecution(HaltReason hr) {

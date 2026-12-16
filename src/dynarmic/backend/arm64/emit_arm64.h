@@ -85,6 +85,7 @@ enum class LinkTarget {
     PageTableSlowPath,
     ReturnToDispatcherSetPC,
     FastDispatchFill,  // Purplish: A32 FastDispatchHint site cache, first miss (fills the site)
+    ExclusiveSlowPath,  // Purplish: `BL exclusive_slow_path; .word sel` (inline exclusives' call-out)
 };
 
 struct Relocation {
@@ -182,6 +183,11 @@ struct EmitConfig {
 
     // Purplish: the frontend has the page_table_slow_path / return_to_dispatcher_set_pc helpers (compact stubs).
     bool compact_stubs = false;
+
+    // Purplish inline exclusives (A32, page-table mode): offset of A32JitState::excl_res (excl_buckets at +8,
+    // excl_hash_mul at +16), 0 = off (callback path). excl_lse: CASAL, else LDAXR/STLXR loops.
+    size_t state_excl_offset = 0;
+    bool excl_lse = false;
 };
 
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);

@@ -43,9 +43,16 @@ struct A32JitState {
     // Host SP of the running run_code/step_code frame (its StackLayout), so the host can scrub the RSB.
     u64 run_sp = 0;
 
-    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). Last member, so no
-    // offsetof above moves; only the dispatcher's inline probe reads it (EmitLookupProbe), never block code.
+    // Dispatcher lookup cache of this Jit (owned by Jit::Impl; null until the first miss). After every
+    // older member, so no offsetof above moves; only the dispatcher's inline probe reads it (EmitLookupProbe), never block code.
     LookupCache* lookup_cache = nullptr;
+
+    // Purplish inline exclusives (emit_arm64_memory.cpp, EmitConfig::state_excl_offset): this thread's monitor
+    // reservation (ExclusiveMonitor::Reservation of its processor id), the monitor's bucket array and its hash
+    // multiplier. Null excl_res: the exclusives call out as before. After lookup_cache, so no older offset moves.
+    void* excl_res = nullptr;
+    void* excl_buckets = nullptr;
+    u64 excl_hash_mul = 0;
 
     u32 Cpsr() const;
     void SetCpsr(u32 cpsr);

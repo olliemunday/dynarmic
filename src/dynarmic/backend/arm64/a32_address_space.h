@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "dynarmic/interface/exclusive_monitor.h"
+
 #include "dynarmic/backend/arm64/address_space.h"
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/interface/A32/config.h"
@@ -40,6 +42,11 @@ protected:
     void OnReclaim() override { block_ranges.ClearCache(); }
     u64 GuestHash(u64 desc, u64 end_desc) override;
     void RegisterCachedBlock(u64 desc, u64 end_desc) override;
+
+    // Purplish: LDREX/STREX inline (UserConfig::inline_exclusive_access, page-table mode, fast monitor).
+    bool InlineExclusives() const {
+        return conf.inline_exclusive_access && conf.page_table && conf.global_monitor && conf.global_monitor->IsFast();
+    }
 
     const A32::UserConfig conf;
     BlockRangeInformation<u32> block_ranges;

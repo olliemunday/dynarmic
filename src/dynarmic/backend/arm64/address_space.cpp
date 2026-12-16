@@ -1161,6 +1161,10 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
             ASSERT(prelude_info.page_table_slow_path);
             c.BL(prelude_info.page_table_slow_path);
             break;
+        case LinkTarget::ExclusiveSlowPath:
+            ASSERT(prelude_info.exclusive_slow_path);
+            c.BL(prelude_info.exclusive_slow_path);
+            break;
         case LinkTarget::ReturnToDispatcherSetPC:
             ASSERT(prelude_info.return_to_dispatcher_set_pc);
             c.BL(prelude_info.return_to_dispatcher_set_pc);

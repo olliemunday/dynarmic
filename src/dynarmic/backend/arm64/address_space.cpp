@@ -1317,7 +1317,11 @@ extern "C" void dynarmic_jit_resolve_pcs(const uintptr_t* pcs, size_t n, unsigne
     std::vector<B> all;
     {
         std::lock_guard<std::mutex> g(g_spaces_mu);
-        for (AddressSpace* a : g_spaces) a->ForEachBlock([&](u64 desc, const void* code) { all.push_back({(uintptr_t)code, desc, !a->IsReclaimable()}); });
+        for (AddressSpace* a : g_spaces) {
+            a->ForEachBlock([&](u64 desc, const void* code) { all.push_back({(uintptr_t)code, desc, !a->IsReclaimable()}); });
+            // Helpers (dispatcher, memory trampolines): desc = bit 63 | PreludeInfo index from run_code
+            a->ForEachHelper([&](size_t i, const void* code) { all.push_back({(uintptr_t)code, (1ull << 63) | i, !a->IsReclaimable()}); });
+        }
     }
     std::sort(all.begin(), all.end(), [](const B& x, const B& y) { return x.code < y.code; });
     for (size_t i = 0; i < n; i++) {

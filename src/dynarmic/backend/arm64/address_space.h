@@ -172,6 +172,17 @@ public:
         }
     }
     bool IsReclaimable() const { return reclaimable; }
+    // Purplish pcprof: each chunk's helper entry points (index into PreludeInfo from run_code on).
+    template<typename F>
+    void ForEachHelper(F&& f) {
+        std::shared_lock<std::shared_mutex> lk(table_mu);
+        for (const auto& [base, ref] : chunk_index) {
+            if (!ref.helpers) continue;
+            const void* const* p = reinterpret_cast<const void* const*>(&ref.helpers->run_code);
+            const size_t n = (sizeof(PreludeInfo) - offsetof(PreludeInfo, run_code)) / sizeof(void*);
+            for (size_t i = 0; i < n; i++) if (p[i]) f(i, p[i]);
+        }
+    }
 
     // --- Code pool pressure (growth chunks come from a fixed pool, cpu/dual_map.cpp) ---
     // A per-task space can be emptied (growth chunks back to the pool, tables cleared, chunk 0 reset to

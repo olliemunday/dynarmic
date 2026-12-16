@@ -163,6 +163,15 @@ public:
     void ClearCache();
     size_t UsedBytes() const;
     size_t BlockCount() const { return block_count; }
+    // Purplish pcprof (dynarmic_jit_resolve_pcs): every block's descriptor and entry point, under table_mu shared.
+    template<typename F>
+    void ForEachBlock(F&& f) {
+        std::shared_lock<std::shared_mutex> lk(table_mu);
+        for (const auto& [d, slot] : blocks) {
+            if (slot.code) f(d.Value(), (const void*)slot.code);
+        }
+    }
+    bool IsReclaimable() const { return reclaimable; }
 
     // --- Code pool pressure (growth chunks come from a fixed pool, cpu/dual_map.cpp) ---
     // A per-task space can be emptied (growth chunks back to the pool, tables cleared, chunk 0 reset to

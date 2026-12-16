@@ -1306,3 +1306,24 @@ fail:
 }
 
 }  // namespace Dynarmic::Backend::Arm64
+
+// Purplish pcprof: host code address -> guest block. For each of the n host PCs, the block whose code starts
+// closest below it in any live space: desc_out = its LocationDescriptor value (0 if none), off_out = pc - block
+// start, shared_out = 1 for a shared-cache space. Takes every space's table lock in turn (shared): a debug tool.
+extern "C" void dynarmic_jit_resolve_pcs(const uintptr_t* pcs, size_t n, unsigned long long* desc_out, unsigned* off_out,
+                                         unsigned char* shared_out) {
+    using namespace Dynarmic::Backend::Arm64;
+    struct B { uintptr_t code; u64 desc; bool shared; };
+    std::vector<B> all;
+    {
+        std::lock_guard<std::mutex> g(g_spaces_mu);
+        for (AddressSpace* a : g_spaces) a->ForEachBlock([&](u64 desc, const void* code) { all.push_back({(uintptr_t)code, desc, !a->IsReclaimable()}); });
+    }
+    std::sort(all.begin(), all.end(), [](const B& x, const B& y) { return x.code < y.code; });
+    for (size_t i = 0; i < n; i++) {
+        auto it = std::upper_bound(all.begin(), all.end(), pcs[i], [](uintptr_t pc, const B& b) { return pc < b.code; });
+        if (it == all.begin() || pcs[i] - (it - 1)->code > (1u << 20)) { desc_out[i] = 0; off_out[i] = 0; shared_out[i] = 0; continue; }
+        --it;
+        desc_out[i] = it->desc; off_out[i] = (unsigned)(pcs[i] - it->code); shared_out[i] = it->shared;
+    }
+}

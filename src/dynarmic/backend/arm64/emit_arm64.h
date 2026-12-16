@@ -84,6 +84,7 @@ enum class LinkTarget {
     // Purplish compact stubs (A32): BL + one data word each, see A32AddressSpace::EmitHelpers.
     PageTableSlowPath,
     ReturnToDispatcherSetPC,
+    FastDispatchFill,  // Purplish: A32 FastDispatchHint site cache, first miss (fills the site)
 };
 
 struct Relocation {
@@ -94,7 +95,16 @@ struct Relocation {
 enum class BlockRelocationType {
     Branch,
     MoveToScratch1,
+    DispatchSite,  // Purplish: an A32 FastDispatchHint site cache; `site` is its {desc, ptr} literal pair
 };
+
+// Purplish: A32 FastDispatchHint site cache (emit_arm64_a32.cpp, AddressSpace::FillDispatchSite). Each site
+// has an 8-byte aligned literal pair {desc, ptr}. desc starts kDispatchSiteEmpty, is written once (to the
+// target's descriptor, or kDispatchSiteNever if the site may not cache) and never changes after that; only
+// ptr is rewritten, like a block link (registered in link_sites under desc). Both sentinels have the
+// single-stepping bit (bit 2 of the upper word) set, which no running Jit's state key has.
+constexpr u64 kDispatchSiteEmpty = u64(4) << 32;
+constexpr u64 kDispatchSiteNever = (u64(4) << 32) | 1;
 
 // One block-link site: the instruction(s) at code_offset get patched to reach `target`.
 struct BlockRelocation {

@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
+
 #include <mcl/bit/bit_field.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/backend/arm64/abi.h"
+#include "dynarmic/backend/arm64/address_space.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
@@ -126,10 +129,79 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
     EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
 }
 
-void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool) {
-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+// Purplish: FastDispatchHint (indirect branches: BX/BLX Rm, LDR/POP PC that is not a return) mode,
+// PURPLISH_JIT_FASTDISP / IOSUSER_JIT_FASTDISP: 0 = jump to the shared dispatcher (upstream),
+// 1 = the dispatcher's lookup-cache probe inlined at the site (its own BR, predicted per site),
+// 2 = a per-site cache of the first target (kDispatchSiteEmpty, emit_arm64.h), then the inline probe,
+// 3 = the per-site cache, then the shared dispatcher (smaller sites).
+// Default 2. Guest microbenchmark on an M4 Mac (iOS 6 n78ap, ns per call): monomorphic BLX Rm 2.22 -> 1.89 (modes 2
+// and 3; mode 1 2.24); 4-way polymorphic and objc_msgSend from app code unchanged in every mode (its stub's first
+// target is in the shared space: never-cache). Costs ~3% more code (12-app tour: pool 179 -> 185 MB).
+static int FastDispatchMode() {
+    static const int mode = [] {
+        const char* e = std::getenv("PURPLISH_JIT_FASTDISP");
+        if (!e) e = std::getenv("IOSUSER_JIT_FASTDISP");
+        return e ? std::atoi(e) : 2;
+    }();
+    return mode;
+}
 
-    // TODO: Implement FastDispatchHint optimization
+void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
+    const int mode = FastDispatchMode();
+    if (!is_single_step && (mode == 2 || mode == 3) && ctx.conf.HasOptimization(OptimizationFlag::BlockLinking)) {
+        // Per-site cache: a dynamic block link. Same halt (and tick) check as the dispatcher, then the state's
+        // key against the site's desc literal (acquire: a desc seen filled orders the ptr load after the fill's
+        // ptr store; desc never changes once filled, ptr only to another valid entry for desc or to the
+        // dispatcher, as AddressSpace relinks / unlinks it). Hit: BR to ptr. Empty site: the chunk's
+        // fast_dispatch_fill helper (Xscratch1 = the literal pair) fills it. Other target: the dispatcher.
+        oaknut::Label fail, miss, fill, lit;
+        code.LDAR(Wscratch0, Xhalt);
+        code.CBNZ(Wscratch0, fail);
+        if (ctx.conf.enable_cycle_counting) {
+            code.CMP(Xticks, 0);
+            code.B(LE, fail);
+        }
+        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+        code.ADR(Xscratch1, lit);
+        code.LDAR(X1, Xscratch1);
+        code.CMP(X1, X0);
+        code.B(NE, miss);
+        code.LDR(Xscratch0, Xscratch1, 8);
+        code.BR(Xscratch0);
+        code.l(miss);
+        code.MOV(X2, kDispatchSiteEmpty);
+        code.CMP(X1, X2);
+        code.B(EQ, fill);
+        if (mode == 2 && AddressSpace::LookupCacheOn()) {
+            EmitLookupProbe(code, offsetof(A32JitState, lookup_cache));  // key still in X0
+        }
+        code.l(fail);
+        EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+        code.l(fill);
+        EmitRelocation(code, ctx, LinkTarget::FastDispatchFill);
+        code.align(8);
+        code.l(lit);
+        code.dx(kDispatchSiteEmpty);  // desc
+        code.dx(0);                   // ptr (read only once desc is filled; position-independent for pcache)
+        return;
+    }
+    if (!is_single_step && mode == 1 && AddressSpace::LookupCacheOn()) {
+        // The dispatcher's hit path, in place: same halt (and tick) check first, then the same probe of the
+        // running Jit's lookup cache (same hit rule). A miss continues into the dispatcher, which re-checks.
+        oaknut::Label fail;
+        code.LDAR(Wscratch0, Xhalt);
+        code.CBNZ(Wscratch0, fail);
+        if (ctx.conf.enable_cycle_counting) {
+            code.CMP(Xticks, 0);
+            code.B(LE, fail);
+        }
+        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
+        EmitLookupProbe(code, offsetof(A32JitState, lookup_cache));
+        code.l(fail);
+    }
+    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {

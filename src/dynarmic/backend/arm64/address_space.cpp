@@ -114,8 +114,20 @@ std::mutex g_spaces_mu;
 std::vector<AddressSpace*> g_spaces;
 std::atomic<u64> g_reclaims{0}, g_reclaimed_bytes{0}, g_alloc_failures{0}, g_small_chunks{0}, g_bails{0};
 std::atomic<u64> g_sc_overflow{0};  // shared-cache blocks translated in a task space because the shared space was at its cap
+// FastDispatchHint site cache (FillDispatchSite): sites filled, sites marked never (target in another space or a
+// hooked page), ptr rewrites to the dispatcher (target dropped) and to a new entry (target retranslated).
+std::atomic<u64> g_site_fills{0}, g_site_never{0}, g_site_unlinks{0}, g_site_relinks{0};
 }  // namespace
 }  // namespace Dynarmic::Backend::Arm64
+
+extern "C" void dynarmic_jit_site_stats(unsigned long long* fills, unsigned long long* never, unsigned long long* unlinks,
+                                        unsigned long long* relinks) {
+    using namespace Dynarmic::Backend::Arm64;
+    *fills = g_site_fills.load();
+    *never = g_site_never.load();
+    *unlinks = g_site_unlinks.load();
+    *relinks = g_site_relinks.load();
+}
 
 // Live pool use by kind (IOSUSER_JIT_STATS): shared-cache space bytes, per-task spaces' bytes and their
 // count, and the unused tails of retired chunks (both kinds; included in the first two).
@@ -373,6 +385,16 @@ void AddressSpace::BumpLookupGen() {
 // space_mutex, so its later generation loads see every earlier bump.
 CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** cache) {
     AddressSpace* priv = tls_private ? tls_private : this;
+    if (const unsigned every = StressSiteDropEvery()) {
+        // Test only (IOSUSER_JIT_STRESS_SITEDROP=n): every n-th dispatcher lookup on this thread drops a block a
+        // FastDispatchHint site was recently filled with (this task's space or the shared one, in turn), while
+        // other threads may be running through the sites: exercises unlink + relink of cached sites.
+        thread_local unsigned n = 0;
+        if (++n % every == 0) {
+            AddressSpace* s = ((n / every) & 1) && priv->sc_space ? priv->sc_space : priv;
+            s->StressSiteDrop(n / every);
+        }
+    }
     const u32 pc = static_cast<u32>(descriptor.Value());
     // Purplish: a shared-cache page this task stored into (TaskPagePrivate) is translated in its own space.
     AddressSpace* target = (priv->sc_space && priv->InSharedRange(pc) && !priv->TaskPagePrivate(pc)) ? priv->sc_space : priv;
@@ -425,6 +447,71 @@ CodePtr AddressSpace::Resolve(IR::LocationDescriptor descriptor, LookupCache** c
         std::abort();
     }
     return mcl::bit_cast<CodePtr>(priv->prelude_info.return_to_dispatcher);
+}
+
+// Purplish: FastDispatchHint site cache fill (see address_space.h). Correctness rests on the block-link rules:
+// the site is registered in this space's link_sites under descriptor before its desc is published, all under
+// space_mutex, so every later drop of the target (InvalidateBasicBlocks, MarkHookedPage) points ptr back at the
+// dispatcher and every retranslation at the new entry (RelinkForDescriptor), exactly like a MoveToScratch1 link;
+// ClearCache / TryReclaim discard the sites with the code holding them. Only a target this space may link to
+// directly is cached: its own block (so the link-site chain covers it) and not in a hooked page (LinkAllowed: a
+// shared-space site runs for every task; a task that made the page private has it hooked here, see
+// MarkHookedPage, and must reach its own translation through Resolve). The block must be the one Resolve just
+// chose for this thread (same routing). Anything else marks the site never-cache: later misses take the
+// dispatcher. desc is written once; a reader that sees it (acquire) sees a ptr that is the fill's or a later
+// relink's, never one for another descriptor.
+CodePtr AddressSpace::FillDispatchSite(IR::LocationDescriptor descriptor, LookupCache** cache, CodePtr lit) {
+    const CodePtr p = Resolve(descriptor, cache);
+    if (tls_halt && *tls_halt) {
+        return p;  // CodeMemoryLow bail (p = the dispatcher) or another halt pending: leave the site empty for now
+    }
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex);
+    const ChunkRef& ch = FindChunk(lit);
+    auto* const slots = reinterpret_cast<std::atomic<u64>*>(reinterpret_cast<std::byte*>(ch.rw) + (reinterpret_cast<u64>(lit) - ch.rx));
+    if (slots[0].load(std::memory_order_relaxed) != kDispatchSiteEmpty) {
+        return p;  // another thread filled (or refused) it meanwhile
+    }
+    const oaknut::JitWriteScope write_scope;  // MAP_JIT mode: the literals are in code memory
+    UnprotectCodeMemory();
+    const CodePtr own = LinkAllowed(descriptor) ? Get(descriptor) : nullptr;
+    if (!own || own != p) {
+        slots[0].store(kDispatchSiteNever, std::memory_order_release);
+        ++g_site_never;
+    } else {
+        {
+            std::unique_lock<std::shared_mutex> table_lock(table_mu);
+            auto [ref, inserted] = blocks.try_emplace(descriptor, BlockSlot{nullptr, kNoSite});
+            link_sites.push_back(LinkSite{lit, ref->second.sites, BlockRelocationType::DispatchSite});
+            ref.value().sites = static_cast<u32>(link_sites.size() - 1);
+        }
+        slots[1].store(reinterpret_cast<u64>(own), std::memory_order_relaxed);
+        slots[0].store(descriptor.Value(), std::memory_order_release);
+        ++g_site_fills;
+        if (StressSiteDropEvery()) {
+            recent_site_targets[recent_site_n++ % recent_site_targets.size()] = descriptor.Value();
+        }
+    }
+    ProtectCodeMemory();
+    return p;
+}
+
+unsigned AddressSpace::StressSiteDropEvery() {
+    static const unsigned every = [] {
+        const char* e = std::getenv("IOSUSER_JIT_STRESS_SITEDROP");
+        return e ? static_cast<unsigned>(std::atoi(e)) : 0u;
+    }();
+    return every;
+}
+
+void AddressSpace::StressSiteDrop(unsigned pick) {
+    std::unique_lock<std::recursive_mutex> space_lock(space_mutex);
+    if (!recent_site_n) {
+        return;
+    }
+    const u64 d = recent_site_targets[pick % std::min<size_t>(recent_site_n, recent_site_targets.size())];
+    tsl::robin_set<IR::LocationDescriptor> one;
+    one.insert(IR::LocationDescriptor{d});
+    InvalidateBasicBlocks(one);  // the guest code is unchanged: the next lookup translates it again
 }
 
 unsigned long long AddressSpace::PerfLock(std::unique_lock<std::recursive_mutex>& lk, unsigned long long& wait_ns, u8 doing) {
@@ -1192,6 +1279,10 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
         case LinkTarget::GetTicksRemaining:
             c.BL(prelude_info.get_ticks_remaining);
             break;
+        case LinkTarget::FastDispatchFill:
+            ASSERT(prelude_info.fast_dispatch_fill);
+            c.B(prelude_info.fast_dispatch_fill);
+            break;
         default:
             ASSERT_FALSE("Invalid relocation target");
         }
@@ -1256,6 +1347,17 @@ void AddressSpace::LinkBlockLink(const CodePtr site, const CodePtr target_ptr, c
             const void* t = target_ptr ? (const void*)target_ptr : (const void*)ch.helpers->return_to_dispatcher;
             auto* slot = reinterpret_cast<std::atomic<u64>*>(reinterpret_cast<std::byte*>(ch.rw) + (reinterpret_cast<u64>(site) + 8 - ch.rx));
             slot->store(reinterpret_cast<u64>(t), std::memory_order_release);
+            break;
+        }
+        case BlockRelocationType::DispatchSite: {
+            // Purplish: FastDispatchHint site cache: only its ptr literal (site + 8) changes, one atomic data
+            // store; its desc (site + 0) stays the target's descriptor. Unlinked = the dispatcher (any chunk's:
+            // the site jumps there with BR), which resolves from the guest state as before.
+            const ChunkRef& ch = FindChunk(site);
+            const void* t = target_ptr ? (const void*)target_ptr : (const void*)ch.helpers->return_to_dispatcher;
+            auto* slot = reinterpret_cast<std::atomic<u64>*>(reinterpret_cast<std::byte*>(ch.rw) + (reinterpret_cast<u64>(site) + 8 - ch.rx));
+            slot->store(reinterpret_cast<u64>(t), std::memory_order_release);
+            ++(target_ptr ? g_site_relinks : g_site_unlinks);
             break;
         }
         default:

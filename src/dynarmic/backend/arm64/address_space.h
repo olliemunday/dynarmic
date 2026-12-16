@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <map>
 #include <deque>
 #include <atomic>
@@ -99,6 +100,16 @@ public:
     // everything else into the space of the task running on this host thread (tls_private).
     // cache: the calling Jit's lookup cache slot (A32JitState::lookup_cache), or nullptr.
     CodePtr Resolve(IR::LocationDescriptor descriptor, LookupCache** cache = nullptr);
+    // Purplish: first miss of an A32 FastDispatchHint site cache (helper fast_dispatch_fill; this = the space whose
+    // code holds the site, lit = the executable address of its {desc, ptr} literal pair, emit_arm64.h). Resolves
+    // descriptor exactly like the dispatcher, then, if the site is still empty, fills it with that block when this
+    // space may link to it (its own block, LinkAllowed), else marks it kDispatchSiteNever. Returns the code to run.
+    CodePtr FillDispatchSite(IR::LocationDescriptor descriptor, LookupCache** cache, CodePtr lit);
+    // Test only (IOSUSER_JIT_STRESS_SITEDROP): drop one of the blocks sites were recently filled with.
+    static unsigned StressSiteDropEvery();
+    void StressSiteDrop(unsigned pick);
+    std::array<u64, 64> recent_site_targets{};  // under space_mutex
+    size_t recent_site_n = 0;
     // Perf hook: report this thread's pending lookup counts (hook kind 6) if at least `min` lookups.
     static void FlushLookupCounts(u32 min);
     static bool LookupCacheOn();
@@ -419,6 +430,7 @@ protected:
         // Purplish compact stubs (A32 only; null elsewhere).
         void* page_table_slow_path = nullptr;
         void* return_to_dispatcher_set_pc = nullptr;
+        void* fast_dispatch_fill = nullptr;  // Purplish: A32 only (FillDispatchSite)
     } prelude_info;
 
     struct Chunk {

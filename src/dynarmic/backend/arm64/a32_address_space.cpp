@@ -323,6 +323,31 @@ void A32AddressSpace::EmitHelpers(PreludeInfo& pi, oaknut::Label& return_from_ru
         code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
     }
 
+    // Purplish: FastDispatchHint site cache, first miss (emit_arm64_a32.cpp). Entered from a site whose desc
+    // literal is still empty, after its halt check; Xscratch1 = the site's literal pair. Resolves and fills
+    // (FillDispatchSite, this space = the one holding the site), then runs the target.
+    pi.fast_dispatch_fill = code.xptr<void*>();
+    {
+        oaknut::Label l_this, l_addr;
+
+        code.MOV(X2, Xscratch1);
+        code.LDR(X0, l_this);
+        code.MOV(X1, Xstate);
+        code.LDR(Xscratch0, l_addr);
+        code.BLR(Xscratch0);
+        code.BR(X0);
+
+        const auto fn = [](A32AddressSpace& self, A32JitState& context, CodePtr lit) -> CodePtr {
+            return self.FillDispatchSite(context.GetLocationDescriptor(), &context.lookup_cache, lit);
+        };
+
+        code.align(8);
+        code.l(l_this);
+        code.dx(mcl::bit_cast<u64>(this));
+        code.l(l_addr);
+        code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+    }
+
     pi.return_from_run_code = code.xptr<void*>();
     {
         code.l(return_from_run_code);

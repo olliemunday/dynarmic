@@ -50,8 +50,7 @@ AddressSpace::AddressSpace(size_t code_cache_size)
     chunk_index.emplace(cur_ref.rx, cur_ref);
 
     // Robin hood probing copes with high load; with the mixing hash this halves bucket arrays.
-    block_entries.max_load_factor(0.85f);
-    block_references.max_load_factor(0.85f);
+    blocks.max_load_factor(0.85f);
 
     // Purplish: IOSUSER_JIT_NO_EH=1 (macOS tests of the flip code-write mode, native/cpu/dual_map.cpp): no Mach
     // exception handler, so the host's SIGBUS handler sees faults in JIT code (iOS builds have none anyway).
@@ -245,8 +244,8 @@ const AddressSpace::ChunkRef& AddressSpace::FindChunk(CodePtr xp) const {
 }
 
 CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
-    if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
-        return iter->second;
+    if (const auto iter = blocks.find(descriptor); iter != blocks.end()) {
+        return iter->second.code;
     }
     return nullptr;
 }
@@ -254,8 +253,7 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
 void AddressSpace::ReserveBlockTables(size_t blocks) {
     std::lock_guard<std::recursive_mutex> space_lock(space_mutex);
     std::unique_lock<std::shared_mutex> table_lock(table_mu);
-    block_entries.reserve(blocks);
-    block_references.reserve(blocks);
+    this->blocks.reserve(blocks);
 }
 
 thread_local AddressSpace* AddressSpace::tls_private = nullptr;
@@ -464,8 +462,8 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
             }
         }
         std::shared_lock<std::shared_mutex> table_lock(table_mu);
-        if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
-            const CodePtr p = iter->second;
+        if (const auto iter = blocks.find(descriptor); iter != blocks.end() && iter->second.code) {
+            const CodePtr p = iter->second.code;
             table_lock.unlock();
             // Fill (skip if another thread is filling this entry). gen was read before the lookup, so the
             // pointer is never tagged with a generation newer than its validity (see Resolve).
@@ -575,8 +573,8 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
     UnprotectCodeMemory();
 
     for (const auto& descriptor : descriptors) {
-        const auto iter = block_entries.find(descriptor);
-        if (iter == block_entries.end()) {
+        const auto iter = blocks.find(descriptor);
+        if (iter == blocks.end() || !iter->second.code) {
             continue;
         }
         if (!dropped) {
@@ -589,7 +587,13 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
 
         {
             std::unique_lock<std::shared_mutex> table_lock(table_mu);
-            block_entries.erase(iter);
+            // Kept with its link sites (their code may still be running; a retranslation relinks them).
+            if (iter->second.sites == kNoSite) {
+                blocks.erase(iter);
+            } else {
+                blocks.find(descriptor).value().code = nullptr;
+            }
+            block_count--;
         }
         dropped++;
     }
@@ -623,10 +627,10 @@ void AddressSpace::ClearCache() {
     BumpLookupGen();  // code memory may be reused below
     {
         std::unique_lock<std::shared_mutex> table_lock(table_mu);
-        block_entries.clear();
+        blocks.clear();
+        block_count = 0;
         BumpLookupGen();
     }
-    block_references.clear();
     link_sites.clear();
     fastmem_patches.clear();
     if (!extra_chunks.empty() && shared_space_users <= 1) {
@@ -801,10 +805,10 @@ bool AddressSpace::TryReclaim() {
     BumpLookupGen();
     {
         std::unique_lock<std::shared_mutex> table_lock(table_mu);
-        block_entries.clear();
+        blocks.clear();
+        block_count = 0;
         BumpLookupGen();
     }
-    block_references.clear();
     link_sites.clear();
     fastmem_patches.clear();
     extra_chunks.clear();  // back to the pool
@@ -944,8 +948,8 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
         static std::atomic<u64> total_blocks{0};
         const u64 nb = ++total_blocks;
         if (JitStatsOn() && (nb & 0xffff) == 0) {
-            std::fprintf(stderr, "[jit] blocks emitted (all spaces): %llu; this space %zu blocks / %zu buckets, %zu refs / %zu buckets, %zu link sites\n",
-                         (unsigned long long)nb, block_entries.size(), block_entries.bucket_count(), block_references.size(), block_references.bucket_count(), link_sites.size());
+            std::fprintf(stderr, "[jit] blocks emitted (all spaces): %llu; this space %zu blocks, %zu keys / %zu buckets, %zu link sites\n",
+                         (unsigned long long)nb, block_count, blocks.size(), blocks.bucket_count(), link_sites.size());
         }
     }
 
@@ -990,7 +994,10 @@ void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescrip
         // Purplish: published only now (GetOrEmit's hit path takes no space_mutex). Self-references Link left
         // unlinked are patched by the relink below.
         std::unique_lock<std::shared_mutex> table_lock(table_mu);
-        ASSERT(block_entries.insert({location, block_info.entry_point}).second);
+        auto [it, inserted] = blocks.try_emplace(location, BlockSlot{nullptr, kNoSite});
+        ASSERT(!it->second.code);
+        it.value().code = block_info.entry_point;
+        block_count++;
     }
     RelinkForDescriptor(location, block_info.entry_point);
     ProtectCodeMemory();
@@ -1182,13 +1189,17 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
         }
     }
 
+    if (!block_info.block_relocations.empty()) {
+        // Sites first, under one exclusive table lock (an insert may rehash `blocks` under the hit path).
+        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        for (const auto& [target_descriptor, code_offset, type] : block_info.block_relocations) {
+            auto [ref, inserted] = blocks.try_emplace(target_descriptor, BlockSlot{nullptr, kNoSite});
+            link_sites.push_back(LinkSite{block_info.entry_point + code_offset, ref->second.sites, type});
+            ref.value().sites = static_cast<u32>(link_sites.size() - 1);
+        }
+    }
     for (const auto& [target_descriptor, code_offset, type] : block_info.block_relocations) {
         const CodePtr site = block_info.entry_point + code_offset;
-        {
-            auto [ref, inserted] = block_references.try_emplace(target_descriptor, kNoSite);
-            link_sites.push_back(LinkSite{site, ref->second, type});
-            ref.value() = static_cast<u32>(link_sites.size() - 1);
-        }
         // Purplish: never a direct link into a hooked page (shared space): a task that patched it must reach it
         // through Resolve (its own translation), so these sites stay on the dispatcher path.
         CodePtr target_ptr = LinkAllowed(target_descriptor) ? Get(target_descriptor) : nullptr;
@@ -1249,11 +1260,11 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
     if (target_ptr && !LinkAllowed(target_descriptor)) {
         return;  // Purplish: a hooked page (shared space): its sites stay unlinked (MarkHookedPage unlinked them)
     }
-    const auto ref = block_references.find(target_descriptor);
-    if (ref == block_references.end()) {
+    const auto ref = blocks.find(target_descriptor);
+    if (ref == blocks.end()) {
         return;
     }
-    for (u32 i = ref->second; i != kNoSite; i = link_sites[i].next) {
+    for (u32 i = ref->second.sites; i != kNoSite; i = link_sites[i].next) {
         const LinkSite& s = link_sites[i];
         LinkBlockLink(s.site, target_ptr, s.type);
         // Purplish: MoveToScratch1 only rewrites the data literal its LDR reads (data side, release

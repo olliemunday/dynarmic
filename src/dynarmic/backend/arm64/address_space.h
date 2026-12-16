@@ -162,7 +162,7 @@ public:
 
     void ClearCache();
     size_t UsedBytes() const;
-    size_t BlockCount() const { return block_entries.size(); }
+    size_t BlockCount() const { return block_count; }
 
     // --- Code pool pressure (growth chunks come from a fixed pool, cpu/dual_map.cpp) ---
     // A per-task space can be emptied (growth chunks back to the pool, tables cleared, chunk 0 reset to
@@ -241,7 +241,7 @@ protected:
     const size_t code_cache_size;
     // Guards block tables and code patching when several Jits share this space.
     std::recursive_mutex space_mutex;
-    // Purplish: block_entries changes take this exclusively (while holding space_mutex), so GetOrEmit's hit path
+    // Purplish: `blocks` changes take this exclusively (while holding space_mutex), so GetOrEmit's hit path
     // can look up under a shared lock without space_mutex. An entry is inserted only after its code is flushed.
     std::shared_mutex table_mu;
     // Perf hook only (written when dynarmic_perf_hook is set): what the space_mutex holder is doing, read
@@ -257,7 +257,7 @@ protected:
     char lookup_gen_pad[64 - sizeof(std::atomic<u64>)];
 
     // Second-level lookup table shared by every Jit of this space, read without a lock (seqlock per entry),
-    // in front of table_mu + block_entries. Filled from GetOrEmit's table hit; an entry is used only if its
+    // in front of table_mu + blocks. Filled from GetOrEmit's table hit; an entry is used only if its
     // gen equals lookup_gen (the rule LookupCache uses), so dropped blocks are never returned.
     struct L2Entry {
         std::atomic<u64> seq{0};  // odd while a writer fills it
@@ -311,21 +311,27 @@ protected:
         }
     };
 
-    // A IR::LocationDescriptor will have one current CodePtr.
-    // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
-    tsl::robin_map<IR::LocationDescriptor, CodePtr, DescriptorHash> block_entries;
-
-    // Every block-link site ever emitted, chained per target descriptor (block_references maps a
-    // target to the index of its newest site). Append-only until ClearCache; sites of invalidated
-    // blocks stay (their code may still be running), as the old per-block infos did.
+    // Purplish: one table per space for both block entry points and link-site chains (was block_entries +
+    // block_references: two robin maps of 24-byte buckets; the shared-cache space reaches ~500k keys, 1M buckets
+    // each). A key has code == nullptr while only links point at it (not translated yet, or invalidated: sites of
+    // invalidated blocks stay, their code may still be running). Inserts and code changes take table_mu
+    // exclusively while holding space_mutex; GetOrEmit's hit path reads under table_mu shared.
     static constexpr u32 kNoSite = ~u32(0);
+    struct BlockSlot {
+        CodePtr code;
+        u32 sites;  // newest link site targeting this descriptor (index into link_sites), or kNoSite
+    };
+    tsl::robin_map<IR::LocationDescriptor, BlockSlot, DescriptorHash> blocks;
+    size_t block_count = 0;  // keys with code
+
+    // Every block-link site ever emitted, chained per target descriptor (BlockSlot::sites is the newest).
+    // Append-only until ClearCache.
     struct LinkSite {
         CodePtr site;
         u32 next;
         BlockRelocationType type;
     };
     std::deque<LinkSite> link_sites;
-    tsl::robin_map<IR::LocationDescriptor, u32, DescriptorHash> block_references;
 
     // Fastmem patch points by absolute host PC (empty in page-table mode).
     tsl::robin_map<CodePtr, FastmemPatchInfo> fastmem_patches;

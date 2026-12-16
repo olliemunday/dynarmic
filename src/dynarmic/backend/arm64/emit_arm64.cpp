@@ -65,9 +65,22 @@ void EmitIR<IR::Opcode::PushRSB>(oaknut::CodeGenerator& code, EmitContext& ctx, 
     code.STR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
     code.ADD(Xscratch2, SP, Xscratch2);
 
-    code.MOV(Xscratch0, target.Value());
-    EmitBlockLinkRelocation(code, ctx, target, BlockRelocationType::MoveToScratch1);
+    // Purplish: both RSB entry words are literals at the end of the block (deferred), not MOVs plus an inline
+    // LDR / B over / literal. The code-pointer literal is a MoveToScratch1 link site whose site offset is the
+    // literal's minus 8, so relinking (literal at site + 8) and the pcache masks work unchanged.
+    SharedLabel l_ptr = GenSharedLabel(), l_desc = GenSharedLabel();
+    code.LDR(Xscratch0, *l_desc);
+    code.LDR(Xscratch1, *l_ptr);
     code.STP(Xscratch0, Xscratch1, Xscratch2, offsetof(StackLayout, rsb));
+
+    ctx.deferred_emits.emplace_back([&code, &ctx, target, l_ptr, l_desc] {
+        code.align(8);
+        code.l(*l_ptr);
+        ctx.ebi.block_relocations.emplace_back(BlockRelocation{target, static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point) - 8, BlockRelocationType::MoveToScratch1});
+        code.dx(0);
+        code.l(*l_desc);
+        code.dx(target.Value());
+    });
 }
 
 template<>

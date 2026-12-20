@@ -107,6 +107,11 @@ enum class BlockRelocationType {
 constexpr u64 kDispatchSiteEmpty = u64(4) << 32;
 constexpr u64 kDispatchSiteNever = (u64(4) << 32) | 1;
 
+// Purplish pcache: which A32 FastDispatchHint code variant this process emits (PURPLISH_JIT_FASTDISP mode and
+// PURPLISH_JIT_LOOKUP_CACHE, as EmitA32Terminal picks it): 0 = plain dispatcher jump (upstream), 1 = inline probe,
+// 2 = site cache + probe, 3 = site cache only. Mixed into A32AddressSpace::GuestHash.
+int A32FastDispatchVariant(bool block_linking);
+
 // One block-link site: the instruction(s) at code_offset get patched to reach `target`.
 struct BlockRelocation {
     IR::LocationDescriptor target;

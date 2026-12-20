@@ -690,6 +690,11 @@ u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
     mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
     mix(conf.page_table && conf.tagged_offset_page_table ? 0x5441474f46465054ull : 0);  // Purplish: tagged offset page table
     mix(conf.page_table && conf.tagged_offset_page_table && conf.mem_group_reuse ? 0x4d454d47525031ull : 0);  // Purplish: memory groups
+    {
+        // Purplish: FastDispatchHint terminal variant (PURPLISH_JIT_FASTDISP, PURPLISH_JIT_LOOKUP_CACHE)
+        const int fd = A32FastDispatchVariant(conf.HasOptimization(OptimizationFlag::BlockLinking));
+        mix(fd ? (0x46444953ull << 8) | static_cast<u64>(fd) : 0);
+    }
     for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
         const auto w = conf.callbacks->MemoryReadCode(a);
         if (!w) {

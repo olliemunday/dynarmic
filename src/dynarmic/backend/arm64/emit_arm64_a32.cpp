@@ -146,6 +146,16 @@ static int FastDispatchMode() {
     return mode;
 }
 
+// Keep in step with the branches below (single-step blocks always take the plain path; their desc differs).
+int A32FastDispatchVariant(bool block_linking) {
+    const int mode = FastDispatchMode();
+    const bool lc = AddressSpace::LookupCacheOn();
+    if ((mode == 2 || mode == 3) && block_linking) {
+        return mode == 2 && lc ? 2 : 3;
+    }
+    return mode == 1 && lc ? 1 : 0;
+}
+
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
     const int mode = FastDispatchMode();
     if (!is_single_step && (mode == 2 || mode == 3) && ctx.conf.HasOptimization(OptimizationFlag::BlockLinking)) {

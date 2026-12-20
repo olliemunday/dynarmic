@@ -66,8 +66,12 @@ struct LookupCache {
     static LookupCache* Create(unsigned bits);
     static void Destroy(LookupCache* c) { std::free(c); }
     // The slot for desc, after growing the cache when it has been evicting a lot (may replace *cache).
-    // min_bits: size of a new cache (A64 Jits start at kMaxBits: iOS 7 boot was 10% slower on small caches).
+    // min_bits: size of a new cache.
     static Entry& SlotFor(LookupCache** cache, u64 desc, unsigned min_bits = kMinBits);
+    // Size of a new A64 cache: kMinBits (grows like A32). PURPLISH_JIT_A64_LC_SMALL / IOSUSER_JIT_A64_LC_SMALL=0:
+    // kMaxBits (old: full size from the start; on 12-15 small caches made iOS 7 boot +10% CPU, before the
+    // rwlock block table and A64 code-page tracking).
+    static unsigned A64MinBits();
     void Flush();
 };
 static_assert(sizeof(LookupCache::Entry) == 32);  // EmitLookupProbe indexes with LSL 5

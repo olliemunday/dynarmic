@@ -378,6 +378,15 @@ LookupCache::Entry& LookupCache::SlotFor(LookupCache** cache, u64 desc, unsigned
     return slot;
 }
 
+unsigned LookupCache::A64MinBits() {
+    static const unsigned bits = [] {
+        const char* e = std::getenv("PURPLISH_JIT_A64_LC_SMALL");
+        if (!e) e = std::getenv("IOSUSER_JIT_A64_LC_SMALL");
+        return (e && std::atoi(e) == 0) ? kMaxBits : kMinBits;
+    }();
+    return bits;
+}
+
 void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset) {
     using namespace oaknut;
     using namespace oaknut::util;

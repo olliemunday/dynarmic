@@ -369,7 +369,7 @@ CodePtr A64AddressSpace::Route(IR::LocationDescriptor descriptor, LookupCache** 
     const u64 key = descriptor.Value();
     LookupCache::Entry* slot = nullptr;
     if (cache && LookupCacheOn()) {
-        slot = &LookupCache::SlotFor(cache, key, LookupCache::kMaxBits);
+        slot = &LookupCache::SlotFor(cache, key, LookupCache::A64MinBits());
         if (slot->desc == key && slot->gen == target->lookup_gen.load(std::memory_order_acquire)) {
             return slot->ptr;
         }

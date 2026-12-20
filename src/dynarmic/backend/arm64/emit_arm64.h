@@ -149,6 +149,8 @@ struct EmitConfig {
     bool absolute_offset_page_table;
     u8 detect_misaligned_access_via_page_table;
     bool only_detect_misalignment_via_page_table_on_page_boundary;
+    // Purplish tagged offset page table (UserConfig::tagged_offset_page_table): offset entries, bit 63 = no direct store.
+    bool tagged_offset_page_table = false;
 
     // Fastmem
     std::optional<u64> fastmem_pointer;

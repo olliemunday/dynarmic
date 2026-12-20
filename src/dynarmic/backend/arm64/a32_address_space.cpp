@@ -629,6 +629,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
         .absolute_offset_page_table = conf.absolute_offset_page_table,
         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
         .only_detect_misalignment_via_page_table_on_page_boundary = conf.only_detect_misalignment_via_page_table_on_page_boundary,
+        .tagged_offset_page_table = conf.page_table != nullptr && conf.tagged_offset_page_table,
 
         .fastmem_pointer = conf.fastmem_pointer,
         .recompile_on_fastmem_failure = conf.recompile_on_fastmem_failure,
@@ -686,6 +687,7 @@ u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
     mix(InlineExclusives() ? (conf.inline_exclusive_lse ? 0x45584c53ull : 0x45584c30ull) : 0);  // Purplish: inline LDREX/STREX
     mix(FpsrManager::LazyOn() ? 0x46504c415a59ull : 0);  // Purplish: lazy standard FPCR / FPSR changes emitted code
     mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
+    mix(conf.page_table && conf.tagged_offset_page_table ? 0x5441474f46465054ull : 0);  // Purplish: tagged offset page table
     for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
         const auto w = conf.callbacks->MemoryReadCode(a);
         if (!w) {

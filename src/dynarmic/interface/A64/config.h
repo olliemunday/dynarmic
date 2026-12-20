@@ -215,6 +215,9 @@ struct UserConfig {
     /// same integer and update the pointer attribute pair atomically.
     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
     int page_table_pointer_mask_bits = 0;
+    /// Purplish tagged offset page table, as A32::UserConfig::tagged_offset_page_table. Needs
+    /// page_table_address_space_bits = 32 and a mirrored table.
+    bool tagged_offset_page_table = false;
     /// Determines what happens if the guest accesses an entry that is off the end of the
     /// page table. If true, Dynarmic will silently mirror page_table's address space. If
     /// false, accessing memory outside of page_table bounds will result in a call to the

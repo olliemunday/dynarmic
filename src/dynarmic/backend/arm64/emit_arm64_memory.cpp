@@ -260,8 +260,35 @@ void EmitDetectMisalignedVAddr(oaknut::CodeGenerator& code, EmitContext& ctx, oa
 // Trashes NZCV
 // Purplish: a store's NOWRITE test (entry bit 0) is one TBNZ to the fallback; EmitArm64 keeps that target in range
 // (EmitContext::short_deferred_pending).
+// Purplish tagged offset page table (EmitConfig::tagged_offset_page_table): entry = (host page - guest page) | tag,
+// 0 = slow path; bit 63 of the tag = no direct store. Xscratch0 = the entry of Xaddr's page (32-bit indexed, mirrored:
+// A32; A64 with page_table_address_space_bits = 32). The access address carries the tag, which TBI ignores.
+static void EmitOffsetEntryLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store) {
+    ASSERT(ctx.conf.page_table_address_space_bits == 32 && ctx.conf.silently_mirror_page_table);
+    code.UBFX(Xscratch0, Xaddr, page_bits, 32 - page_bits);
+    code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
+    if (is_store) {
+        code.TBNZ(Xscratch0, 63, *fallback);
+        ctx.short_deferred_pending = true;   // TBNZ range: keep the fallback near
+    }
+    code.CBZ(Xscratch0, *fallback);
+}
+
+// The access is [entry + UXTW(Waddr)]: no mask of the entry and no in-page offset (`*extend32_out` is set).
 template<size_t bitsize>
-std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store = false) {
+std::pair<oaknut::XReg, oaknut::XReg> InlineOffsetTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store) {
+    EmitDetectMisalignedVAddr<bitsize>(code, ctx, Xaddr, fallback);
+    EmitOffsetEntryLookup(code, ctx, Xaddr, fallback, is_store);
+    return std::make_pair(Xscratch0, Xaddr);
+}
+
+template<size_t bitsize>
+std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xaddr, const SharedLabel& fallback, bool is_store = false, bool* extend32_out = nullptr) {
+    if (ctx.conf.tagged_offset_page_table) {
+        ASSERT(extend32_out);
+        *extend32_out = true;
+        return InlineOffsetTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, is_store);
+    }
     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
@@ -511,8 +538,9 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
-    EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+    bool extend32 = false;
+    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, false, &extend32);
+    EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, extend32);
 
     if (UseCompactSlowPath<bitsize>(ctx, ordered, fp)) {
         ctx.short_deferred_pending = true;
@@ -565,8 +593,9 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true);
-    EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+    bool extend32 = false;
+    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true, &extend32);
+    EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, extend32);
 
     if (UseCompactSlowPath<bitsize>(ctx, ordered, fp)) {
         ctx.short_deferred_pending = true;
@@ -636,6 +665,11 @@ void EmitExclusiveHostAddress(oaknut::CodeGenerator& code, EmitContext& ctx, oak
     if constexpr (bitsize > 8) {
         code.TST(Xaddr, bitsize / 8 - 1);
         code.B(NE, *fallback);
+    }
+    if (ctx.conf.tagged_offset_page_table) {  // Purplish offset page table (EmitOffsetEntryLookup)
+        EmitOffsetEntryLookup(code, ctx, Xaddr, fallback, is_store);
+        code.ADD(Xout, Xscratch0, oaknut::RReg{Xaddr.toW()}, oaknut::AddSubExt::UXTW);
+        return;
     }
     if (ctx.conf.silently_mirror_page_table || unused_top_bits == 0) {
         code.UBFX(Xscratch0, Xaddr, page_bits, valid_page_index_bits);

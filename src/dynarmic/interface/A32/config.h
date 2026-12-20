@@ -170,6 +170,11 @@ struct UserConfig {
     /// same integer and update the pointer attribute pair atomically.
     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
     int page_table_pointer_mask_bits = 0;
+    /// Purplish tagged offset page table (false = off). page_table entries are offsets: host address = entry +
+    /// zero-extended low 32 bits of the guest address, 0 = slow path; bit 63 set = no direct store (slow path), bits
+    /// 56-63 are a tag the host's Top Byte Ignore drops on access. Overrides absolute_offset_page_table /
+    /// page_table_pointer_mask_bits. The host must have TBI for data accesses.
+    bool tagged_offset_page_table = false;
     /// Determines if we should detect memory accesses via page_table that straddle are
     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant
     /// memory callback.

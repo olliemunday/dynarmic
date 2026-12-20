@@ -97,6 +97,15 @@ void CountFarLink(const char* what) {
     }
 }
 }  // namespace
+bool JitTableMutex::Rw() {
+    static const bool on = [] {
+        const char* e = std::getenv("PURPLISH_JIT_RWLOCK");
+        if (!e) e = std::getenv("IOSUSER_JIT_RWLOCK");
+        return !e || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 }  // namespace Dynarmic::Backend::Arm64
 
 extern "C" unsigned long long dynarmic_jit_far_links() {
@@ -309,7 +318,7 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
 
 void AddressSpace::ReserveBlockTables(size_t blocks) {
     std::lock_guard<std::recursive_mutex> space_lock(space_mutex);
-    std::unique_lock<std::shared_mutex> table_lock(table_mu);
+    std::unique_lock<JitTableMutex> table_lock(table_mu);
     this->blocks.reserve(blocks);
 }
 
@@ -530,7 +539,7 @@ CodePtr AddressSpace::FillDispatchSite(IR::LocationDescriptor descriptor, Lookup
         ++g_site_never;
     } else {
         {
-            std::unique_lock<std::shared_mutex> table_lock(table_mu);
+            std::unique_lock<JitTableMutex> table_lock(table_mu);
             auto [ref, inserted] = blocks.try_emplace(descriptor, BlockSlot{nullptr, kNoSite});
             link_sites.push_back(LinkSite{lit, ref->second.sites, BlockRelocationType::DispatchSite});
             ref.value().sites = static_cast<u32>(link_sites.size() - 1);
@@ -607,7 +616,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
                 return p;
             }
         }
-        std::shared_lock<std::shared_mutex> table_lock(table_mu);
+        std::shared_lock<JitTableMutex> table_lock(table_mu);
         if (const auto iter = blocks.find(descriptor); iter != blocks.end() && iter->second.code) {
             const CodePtr p = iter->second.code;
             table_lock.unlock();
@@ -805,7 +814,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         RelinkForDescriptor(descriptor, nullptr);
 
         {
-            std::unique_lock<std::shared_mutex> table_lock(table_mu);
+            std::unique_lock<JitTableMutex> table_lock(table_mu);
             // Kept with its link sites (their code may still be running; a retranslation relinks them).
             if (iter->second.sites == kNoSite) {
                 blocks.erase(iter);
@@ -817,7 +826,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         dropped++;
     }
     if (dropped) {
-        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
         BumpLookupGen();  // after the erases too (GetOrEmit hit path)
     }
 
@@ -846,7 +855,7 @@ void AddressSpace::ClearCache() {
     BumpEmitEpoch();
     BumpLookupGen();  // code memory may be reused below
     {
-        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
         blocks.clear();
         block_count = 0;
         BumpLookupGen();
@@ -1025,7 +1034,7 @@ bool AddressSpace::TryReclaim() {
     BumpEmitEpoch();
     BumpLookupGen();
     {
-        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
         blocks.clear();
         block_count = 0;
         BumpLookupGen();
@@ -1214,7 +1223,7 @@ void AddressSpace::FinishBlock(EmittedBlockInfo& block_info, IR::LocationDescrip
     {
         // Purplish: published only now (GetOrEmit's hit path takes no space_mutex). Self-references Link left
         // unlinked are patched by the relink below.
-        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
         auto [it, inserted] = blocks.try_emplace(location, BlockSlot{nullptr, kNoSite});
         ASSERT(!it->second.code);
         it.value().code = block_info.entry_point;
@@ -1597,7 +1606,7 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
 
     if (!block_info.block_relocations.empty()) {
         // Sites first, under one exclusive table lock (an insert may rehash `blocks` under the hit path).
-        std::unique_lock<std::shared_mutex> table_lock(table_mu);
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
         for (const auto& [target_descriptor, code_offset, type] : block_info.block_relocations) {
             auto [ref, inserted] = blocks.try_emplace(target_descriptor, BlockSlot{nullptr, kNoSite});
             link_sites.push_back(LinkSite{block_info.entry_point + code_offset, ref->second.sites, type});

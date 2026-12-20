@@ -13,6 +13,7 @@
 #include <vector>
 #include <mutex>
 #include <shared_mutex>
+#include <pthread.h>
 #include <optional>
 
 #include <mcl/stdint.hpp>
@@ -77,6 +78,29 @@ static_assert(sizeof(LookupCache) == 32);         // EmitLookupProbe: entries at
 // descriptor key in X0; branches to the block on a hit, falls through on a miss (key still in X0).
 // cache_offset: offsetof(JitState, lookup_cache). Clobbers X1-X3 and Xscratch0.
 void EmitLookupProbe(oaknut::CodeGenerator& code, size_t cache_offset);
+
+// Purplish: the block table's reader-writer lock (AddressSpace::table_mu). libc++ std::shared_mutex takes one internal
+// mutex for every lock_shared, so readers on many threads (GetOrEmit's hit path) queue and kernel-spin on it even with
+// no writer; pthread_rwlock_t admits a reader with one atomic. PURPLISH_JIT_RWLOCK / IOSUSER_JIT_RWLOCK=0: the old
+// std::shared_mutex (A/B). The choice is read once, before the first lock.
+class JitTableMutex {
+public:
+    JitTableMutex() = default;
+    ~JitTableMutex() { pthread_rwlock_destroy(&rw_); }
+    JitTableMutex(const JitTableMutex&) = delete;
+    JitTableMutex& operator=(const JitTableMutex&) = delete;
+    void lock() { Rw() ? (void)pthread_rwlock_wrlock(&rw_) : sm_.lock(); }
+    bool try_lock() { return Rw() ? pthread_rwlock_trywrlock(&rw_) == 0 : sm_.try_lock(); }
+    void unlock() { Rw() ? (void)pthread_rwlock_unlock(&rw_) : sm_.unlock(); }
+    void lock_shared() { Rw() ? (void)pthread_rwlock_rdlock(&rw_) : sm_.lock_shared(); }
+    bool try_lock_shared() { return Rw() ? pthread_rwlock_tryrdlock(&rw_) == 0 : sm_.try_lock_shared(); }
+    void unlock_shared() { Rw() ? (void)pthread_rwlock_unlock(&rw_) : sm_.unlock_shared(); }
+    static bool Rw();
+
+private:
+    pthread_rwlock_t rw_ = PTHREAD_RWLOCK_INITIALIZER;
+    std::shared_mutex sm_;
+};
 
 class AddressSpace {
 public:
@@ -192,7 +216,7 @@ public:
     // Purplish pcprof (dynarmic_jit_resolve_pcs): every block's descriptor and entry point, under table_mu shared.
     template<typename F>
     void ForEachBlock(F&& f) {
-        std::shared_lock<std::shared_mutex> lk(table_mu);
+        std::shared_lock<JitTableMutex> lk(table_mu);
         for (const auto& [d, slot] : blocks) {
             if (slot.code) f(d.Value(), (const void*)slot.code);
         }
@@ -201,7 +225,7 @@ public:
     // Purplish pcprof: each chunk's helper entry points (index into PreludeInfo from run_code on).
     template<typename F>
     void ForEachHelper(F&& f) {
-        std::shared_lock<std::shared_mutex> lk(table_mu);
+        std::shared_lock<JitTableMutex> lk(table_mu);
         for (const auto& [base, ref] : chunk_index) {
             if (!ref.helpers) continue;
             const void* const* p = reinterpret_cast<const void* const*>(&ref.helpers->run_code);
@@ -314,7 +338,7 @@ protected:
     std::recursive_mutex space_mutex;
     // Purplish: `blocks` changes take this exclusively (while holding space_mutex), so GetOrEmit's hit path
     // can look up under a shared lock without space_mutex. An entry is inserted only after its code is flushed.
-    std::shared_mutex table_mu;
+    JitTableMutex table_mu;
     // Perf hook only (written when dynarmic_perf_hook is set): what the space_mutex holder is doing, read
     // by a thread that has to wait for it. 0 lookup, 1 compile, 2 invalidate/clear, 3 other (reclaim).
     std::atomic<u8> perf_holder{0};

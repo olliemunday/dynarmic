@@ -151,6 +151,9 @@ struct EmitConfig {
     bool only_detect_misalignment_via_page_table_on_page_boundary;
     // Purplish tagged offset page table (UserConfig::tagged_offset_page_table): offset entries, bit 63 = no direct store.
     bool tagged_offset_page_table = false;
+    // Purplish memory groups (UserConfig::mem_group_reuse): one lookup per group, host pointer in Xgroup (x25).
+    bool mem_group_reuse = false;
+    bool mem_group_second_reg = false;   // A64: x23 as a second group register (not allocated then)
 
     // Fastmem
     std::optional<u64> fastmem_pointer;

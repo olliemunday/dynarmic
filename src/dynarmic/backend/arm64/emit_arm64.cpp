@@ -331,8 +331,11 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     EmittedBlockInfo ebi;
 
     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
-    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
+    // Purplish memory groups, second group register (x23): not allocated.
+    static const std::vector<int> gpr_no23 = [] { std::vector<int> v; for (int r : GPR_ORDER) if (r != 23) v.push_back(r); return v; }();
+    RegAlloc reg_alloc{code, fpsr_manager, conf.mem_group_second_reg ? gpr_no23 : std::vector<int>(GPR_ORDER), FPR_ORDER};
     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
+    if (conf.mem_group_reuse) PlanMemGroups(ctx);   // Purplish memory groups
     fpsr_manager.SetFpcr(ctx.FPCR().Value(), ctx.FPCR(false).Value());
 
     ebi.entry_point = code.xptr<CodePtr>();

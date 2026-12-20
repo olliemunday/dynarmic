@@ -218,6 +218,10 @@ struct UserConfig {
     /// Purplish tagged offset page table, as A32::UserConfig::tagged_offset_page_table. Needs
     /// page_table_address_space_bits = 32 and a mirrored table.
     bool tagged_offset_page_table = false;
+    /// Purplish, as A32::UserConfig::mem_group_reuse.
+    bool mem_group_reuse = false;
+    /// Purplish: with mem_group_reuse, x23 holds a second group's host pointer (one fewer allocatable register).
+    bool mem_group_second_reg = false;
     /// Determines what happens if the guest accesses an entry that is off the end of the
     /// page table. If true, Dynarmic will silently mirror page_table's address space. If
     /// false, accessing memory outside of page_table bounds will result in a call to the

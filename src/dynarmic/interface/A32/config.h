@@ -175,6 +175,10 @@ struct UserConfig {
     /// 56-63 are a tag the host's Top Byte Ignore drops on access. Overrides absolute_offset_page_table /
     /// page_table_pointer_mask_bits. The host must have TBI for data accesses.
     bool tagged_offset_page_table = false;
+    /// Purplish (needs tagged_offset_page_table): plain loads/stores of one block that share a base value with constant
+    /// offsets in one page do one page lookup (writable entries only) and then access [host pointer + imm]. The host
+    /// must free no page frame a JIT thread may still hold until that thread has passed a block boundary.
+    bool mem_group_reuse = false;
     /// Determines if we should detect memory accesses via page_table that straddle are
     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant
     /// memory callback.

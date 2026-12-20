@@ -21,6 +21,11 @@ constexpr oaknut::XReg Xstate{28};
 constexpr oaknut::XReg Xhalt{27};
 constexpr oaknut::XReg Xticks{26};
 constexpr oaknut::XReg Xfastmem{25};
+// Purplish memory groups (EmitConfig::mem_group_reuse): the host pointer of the live group, 0 = group check failed.
+// Page-table mode never uses fastmem, so x25 is free there; it is callee-saved, so host calls keep it.
+constexpr oaknut::XReg Xgroup{25};
+// Second group register (EmitConfig::mem_group_second_reg, A64): x23, taken out of the allocation order then.
+constexpr oaknut::XReg Xgroup2{23};
 constexpr oaknut::XReg Xpagetable{24};
 
 constexpr oaknut::XReg Xscratch0{16}, Xscratch1{17}, Xscratch2{30};

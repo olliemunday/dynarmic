@@ -630,6 +630,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
         .only_detect_misalignment_via_page_table_on_page_boundary = conf.only_detect_misalignment_via_page_table_on_page_boundary,
         .tagged_offset_page_table = conf.page_table != nullptr && conf.tagged_offset_page_table,
+        .mem_group_reuse = conf.page_table != nullptr && conf.tagged_offset_page_table && conf.mem_group_reuse,
 
         .fastmem_pointer = conf.fastmem_pointer,
         .recompile_on_fastmem_failure = conf.recompile_on_fastmem_failure,
@@ -688,6 +689,7 @@ u64 A32AddressSpace::GuestHash(u64 desc, u64 end_desc) {
     mix(FpsrManager::LazyOn() ? 0x46504c415a59ull : 0);  // Purplish: lazy standard FPCR / FPSR changes emitted code
     mix(static_cast<u64>(conf.page_table_pointer_mask_bits) | (static_cast<u64>(conf.detect_misaligned_access_via_page_table) << 32));
     mix(conf.page_table && conf.tagged_offset_page_table ? 0x5441474f46465054ull : 0);  // Purplish: tagged offset page table
+    mix(conf.page_table && conf.tagged_offset_page_table && conf.mem_group_reuse ? 0x4d454d47525031ull : 0);  // Purplish: memory groups
     for (u32 a = pc & ~3u; a <= (end & ~3u); a += 4) {
         const auto w = conf.callbacks->MemoryReadCode(a);
         if (!w) {

@@ -5,6 +5,10 @@
 
 #include "dynarmic/backend/arm64/emit_arm64_memory.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstdio>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -520,6 +524,131 @@ void EmitCompactSlowPath(oaknut::CodeGenerator& code, EmitContext& ctx, int addr
             ((uoff & 0xfff) << 13) | ((uoff >> 12) << 29));
 }
 
+// Purplish memory groups (EmitConfig::mem_group_reuse, PlanMemGroups). Head: Xgroup = host address of the group's low
+// guest address when [low, low + span) lies in one page whose entry is mapped and writable (bit 63 clear), else 0.
+// Writable only: a NOWRITE entry (zero page, COW, file page) is replaced by the first store to the page, also by this
+// thread's own slow path, which would leave Xgroup on the old frame. A writable entry changes only by munmap /
+// MAP_FIXED / fork in another thread (the host defers freeing such frames past a block boundary) or by this thread's
+// svc, which ends every group.
+static oaknut::XReg GroupReg(const MemGroupMember& g) { return g.reg ? Xgroup2 : Xgroup; }
+
+static void EmitGroupHead(oaknut::CodeGenerator& code, const MemGroupMember& g, oaknut::XReg Xaddr) {
+    const oaknut::XReg Xg = GroupReg(g);
+    const oaknut::WReg Waddr = Xaddr.toW();
+    if (g.head_delta < 0) {
+        code.SUB(Wscratch0, Waddr, static_cast<u32>(-g.head_delta));
+    } else if (g.head_delta > 0) {
+        code.ADD(Wscratch0, Waddr, static_cast<u32>(g.head_delta));
+    } else {
+        code.MOV(Wscratch0, Waddr);
+    }
+    oaknut::Label skip;
+    code.MOV(Xg, XZR);
+    code.AND(Wscratch1, Wscratch0, 0xfff);
+    code.CMP(Wscratch1, 4096 - g.span);
+    code.B(HI, skip);
+    code.UBFX(Xscratch1, Xscratch0, page_bits, 32 - page_bits);
+    code.LDR(Xscratch1, Xpagetable, Xscratch1, LSL, 3);
+    code.TBNZ(Xscratch1, 63, skip);
+    code.CBZ(Xscratch1, skip);
+    code.ADD(Xg, Xscratch1, oaknut::RReg{Wscratch0}, oaknut::AddSubExt::UXTW);
+    code.l(skip);
+}
+
+template<size_t bitsize>
+static void EmitGroupAccess(oaknut::CodeGenerator& code, oaknut::XReg Xg, bool is_store, int value_idx, s32 k) {
+    constexpr s32 bytes = static_cast<s32>(bitsize / 8);
+    const oaknut::WReg W{value_idx};
+    const oaknut::XReg X{value_idx};
+    if (k % bytes == 0) {
+        const u32 u = static_cast<u32>(k);
+        if constexpr (bitsize == 8) is_store ? code.STRB(W, Xg, u) : code.LDRB(W, Xg, u);
+        if constexpr (bitsize == 16) is_store ? code.STRH(W, Xg, u) : code.LDRH(W, Xg, u);
+        if constexpr (bitsize == 32) is_store ? code.STR(W, Xg, u) : code.LDR(W, Xg, u);
+        if constexpr (bitsize == 64) is_store ? code.STR(X, Xg, u) : code.LDR(X, Xg, u);
+    } else {
+        ASSERT(k < 256);
+        if constexpr (bitsize == 8) is_store ? code.STURB(W, Xg, k) : code.LDURB(W, Xg, k);
+        if constexpr (bitsize == 16) is_store ? code.STURH(W, Xg, k) : code.LDURH(W, Xg, k);
+        if constexpr (bitsize == 32) is_store ? code.STUR(W, Xg, k) : code.LDUR(W, Xg, k);
+        if constexpr (bitsize == 64) is_store ? code.STUR(X, Xg, k) : code.LDUR(X, Xg, k);
+    }
+}
+
+// A member (head included): CBZ Xgroup -> today's lookup + access + slow path, emitted out of line; else one
+// LDR/STR [Xgroup, #k]. The slow path is the compact stub when UseCompactSlowPath, else the full call (A64).
+template<size_t bitsize>
+static void EmitGroupMember(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, const MemGroupMember& g, oaknut::XReg Xaddr, int value_idx, bool is_store, bool compact, const SlowPathFpState& fp) {
+    SharedLabel slow = GenSharedLabel(), end = GenSharedLabel();
+    code.CBZ(GroupReg(g), *slow);
+    EmitGroupAccess<bitsize>(code, GroupReg(g), is_store, value_idx, g.k);
+    code.l(*end);
+    auto resume = std::make_shared<CodePtr>(code.xptr<CodePtr>());
+    ctx.short_deferred_pending = true;
+    if (!compact) {
+        ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr, value_idx, is_store, slow, end, fp] {
+            code.l(*slow);
+            SharedLabel fallback = GenSharedLabel();
+            bool extend32 = false;
+            const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, is_store, &extend32);
+            if (is_store) {
+                EmitMemoryStr<bitsize>(code, value_idx, Xbase, Xoffset, false, extend32);
+            } else {
+                EmitMemoryLdr<bitsize>(code, value_idx, Xbase, Xoffset, false, extend32);
+            }
+            code.B(*end);
+            code.l(*fallback);
+            SlowPathFpBeforeCall(code, fp);
+            code.MOV(Xscratch0, Xaddr);
+            if (is_store) {
+                code.MOV(Xscratch1, oaknut::XReg{value_idx});
+                EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+            } else {
+                EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+                code.MOV(oaknut::XReg{value_idx}, Xscratch0);
+            }
+            SlowPathFpAfterCall(code, fp);
+            ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
+            code.B(*end);
+        });
+        return;
+    }
+    ctx.deferred_emits.emplace_back([&code, &ctx, Xaddr, value_idx, is_store, slow, resume] {
+        code.l(*slow);
+        SharedLabel fallback = GenSharedLabel();
+        bool extend32 = false;
+        const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, is_store, &extend32);
+        if (is_store) {
+            EmitMemoryStr<bitsize>(code, value_idx, Xbase, Xoffset, false, extend32);
+        } else {
+            EmitMemoryLdr<bitsize>(code, value_idx, Xbase, Xoffset, false, extend32);
+        }
+        code.B(*resume);
+        code.l(*fallback);
+        EmitCompactSlowPath<bitsize>(code, ctx, Xaddr.index(), value_idx, is_store, *resume);
+    });
+}
+
+// Returns true when the access was emitted as a group member.
+template<size_t bitsize>
+static bool TryEmitGroupMember(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, oaknut::XReg Xaddr, int value_idx, bool is_store, bool ordered, const SlowPathFpState& fp) {
+    if constexpr (bitsize > 64) {
+        return false;
+    } else {
+        if (ctx.mem_group.empty()) return false;
+        const auto it = ctx.mem_group.find(inst);
+        if (it == ctx.mem_group.end()) return false;
+        if (it->second.head) {
+            EmitGroupHead(code, it->second, Xaddr);
+            ctx.mem_group_live[it->second.reg] = it->second.id;
+        }
+        if (ctx.mem_group_live[it->second.reg] != it->second.id) return false;   // head not emitted as one: Xgroup is not ours
+        if (ordered) return false;   // plain access
+        EmitGroupMember<bitsize>(code, ctx, inst, it->second, Xaddr, value_idx, is_store, UseCompactSlowPath<bitsize>(ctx, ordered, fp), fp);
+        return true;
+    }
+}
+
 template<size_t bitsize>
 void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -535,6 +664,8 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
     const SlowPathFpState fp = CaptureSlowPathFp(ctx);
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
+
+    if (TryEmitGroupMember<bitsize>(code, ctx, inst, *Xaddr, Rvalue->index(), false, ordered, fp)) return;
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
@@ -590,6 +721,8 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
     const SlowPathFpState fp = CaptureSlowPathFp(ctx);
     ctx.reg_alloc.SpillFlags();
     RegAlloc::Realize(Xaddr, Rvalue);
+
+    if (TryEmitGroupMember<bitsize>(code, ctx, inst, *Xaddr, Rvalue->index(), true, ordered, fp)) return;
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
@@ -1103,5 +1236,236 @@ template void EmitExclusiveWriteMemory<16>(oaknut::CodeGenerator& code, EmitCont
 template void EmitExclusiveWriteMemory<32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
 template void EmitExclusiveWriteMemory<64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
 template void EmitExclusiveWriteMemory<128>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
+
+
+// Purplish memory groups: plan (EmitConfig::mem_group_reuse). Each plain 8-64-bit, non-ordered, non-exclusive load or
+// store's address is resolved through Identity and Add/Sub(x, imm) to (root SSA value or constant, offset). Accesses
+// of one root form a group while their byte span stays <= kMaxSpan; anything that can run host code that changes this
+// task's mappings (svc, exceptions, cache / coprocessor ops, barriers, exclusives) closes every open group. Only one
+// group can hold Xgroup at a time, so the groups kept are a best non-overlapping set (weight = members - 1).
+namespace {
+constexpr s64 kMemGroupMaxSpan = 1024;
+
+bool MemGroupAccess(const IR::Inst& inst, bool& store, unsigned& bytes, bool& exclusive, bool& wide) {
+    using O = IR::Opcode;
+    exclusive = wide = false;
+    switch (inst.GetOpcode()) {
+#define MGA(o, st, b, ex) \
+    case O::o: store = st; bytes = b; exclusive = ex; wide = b > 8; return true;
+        MGA(A32ReadMemory8, false, 1, false) MGA(A32ReadMemory16, false, 2, false) MGA(A32ReadMemory32, false, 4, false) MGA(A32ReadMemory64, false, 8, false)
+        MGA(A32WriteMemory8, true, 1, false) MGA(A32WriteMemory16, true, 2, false) MGA(A32WriteMemory32, true, 4, false) MGA(A32WriteMemory64, true, 8, false)
+        MGA(A64ReadMemory8, false, 1, false) MGA(A64ReadMemory16, false, 2, false) MGA(A64ReadMemory32, false, 4, false) MGA(A64ReadMemory64, false, 8, false)
+        MGA(A64WriteMemory8, true, 1, false) MGA(A64WriteMemory16, true, 2, false) MGA(A64WriteMemory32, true, 4, false) MGA(A64WriteMemory64, true, 8, false)
+        MGA(A64ReadMemory128, false, 16, false) MGA(A64WriteMemory128, true, 16, false)
+        MGA(A32ExclusiveReadMemory8, false, 1, true) MGA(A32ExclusiveReadMemory16, false, 2, true) MGA(A32ExclusiveReadMemory32, false, 4, true) MGA(A32ExclusiveReadMemory64, false, 8, true)
+        MGA(A32ExclusiveWriteMemory8, true, 1, true) MGA(A32ExclusiveWriteMemory16, true, 2, true) MGA(A32ExclusiveWriteMemory32, true, 4, true) MGA(A32ExclusiveWriteMemory64, true, 8, true)
+        MGA(A64ExclusiveReadMemory8, false, 1, true) MGA(A64ExclusiveReadMemory16, false, 2, true) MGA(A64ExclusiveReadMemory32, false, 4, true) MGA(A64ExclusiveReadMemory64, false, 8, true)
+        MGA(A64ExclusiveReadMemory128, false, 16, true)
+        MGA(A64ExclusiveWriteMemory8, true, 1, true) MGA(A64ExclusiveWriteMemory16, true, 2, true) MGA(A64ExclusiveWriteMemory32, true, 4, true) MGA(A64ExclusiveWriteMemory64, true, 8, true)
+        MGA(A64ExclusiveWriteMemory128, true, 16, true)
+#undef MGA
+    default:
+        return false;
+    }
+}
+
+bool MemGroupBreak(const IR::Inst& inst) {
+    using O = IR::Opcode;
+    switch (inst.GetOpcode()) {
+    case O::A32CallSupervisor:
+    case O::A32ExceptionRaised:
+    case O::A64CallSupervisor:
+    case O::A64ExceptionRaised:
+    case O::A64DataCacheOperationRaised:
+    case O::A64InstructionCacheOperationRaised:
+    case O::A32ClearExclusive:
+    case O::A64ClearExclusive:
+        return true;
+    default:
+        return inst.IsBarrier() || inst.IsCoprocessorInstruction() || inst.CausesCPUException() || inst.AltersExclusiveState();
+    }
+}
+
+void MemGroupResolveAddr(IR::Value v, const IR::Inst*& root, s64& off) {
+    using O = IR::Opcode;
+    off = 0;
+    for (int depth = 0; depth < 64; depth++) {
+        if (v.IsImmediate()) {
+            root = nullptr;
+            off += static_cast<s64>(static_cast<u32>(v.GetImmediateAsU64()));   // low 32 bits are what the table sees
+            return;
+        }
+        const IR::Inst* in = v.GetInst();
+        const O op = in->GetOpcode();
+        if (op == O::Identity) {
+            v = in->GetArg(0);
+            continue;
+        }
+        const bool add = op == O::Add32 || op == O::Add64, sub = op == O::Sub32 || op == O::Sub64;
+        if ((add || sub) && in->GetArg(2).IsImmediate() && in->GetArg(2).GetU1() == sub) {
+            const bool w32 = op == O::Add32 || op == O::Sub32;
+            auto imm = [&](IR::Value x) { return w32 ? static_cast<s64>(static_cast<s32>(x.GetImmediateAsU64())) : static_cast<s64>(x.GetImmediateAsU64()); };
+            if (in->GetArg(1).IsImmediate()) {
+                off += sub ? -imm(in->GetArg(1)) : imm(in->GetArg(1));
+                v = in->GetArg(0);
+                continue;
+            }
+            if (add && in->GetArg(0).IsImmediate()) {
+                off += imm(in->GetArg(0));
+                v = in->GetArg(1);
+                continue;
+            }
+        }
+        root = in;
+        return;
+    }
+    root = v.IsImmediate() ? nullptr : v.GetInst();
+}
+}  // namespace
+
+void PlanMemGroups(EmitContext& ctx) {
+    struct Acc {
+        const IR::Inst* inst;
+        size_t idx;
+        s64 off;
+        unsigned bytes;
+    };
+    struct Grp {
+        const IR::Inst* root;
+        s64 lo, hi;
+        std::vector<Acc> m;
+    };
+    std::vector<Grp> open, done;
+    struct Stats {   // IOSUSER_PT_GROUP_STATS=</abs/file>: emit-time counts, rewritten every 256 planned blocks
+        std::atomic<u64> blocks{0}, accesses{0}, groups{0}, members{0}, cand{0}, cand_members{0};
+    };
+    static Stats st;
+    static const char* st_path = std::getenv("IOSUSER_PT_GROUP_STATS");
+    u64 st_acc = 0;
+    auto close_all = [&] {
+        for (Grp& g : open) done.push_back(std::move(g));
+        open.clear();
+    };
+    size_t idx = 0;
+    for (const IR::Inst& inst : ctx.block) {
+        idx++;
+        bool store, exclusive, wide;
+        unsigned bytes;
+        if (MemGroupAccess(inst, store, bytes, exclusive, wide)) {
+            st_acc++;
+            if (exclusive) {
+                close_all();
+                continue;
+            }
+            if (bytes > 8 || IsOrdered(inst.GetArg(store ? 3 : 2).GetAccType())) continue;
+            const IR::Inst* root;
+            s64 off;
+            MemGroupResolveAddr(inst.GetArg(1), root, off);
+            if (!root) off &= 0xffffffff;
+            const s64 lo = off, hi = off + bytes;
+            auto it = std::find_if(open.begin(), open.end(), [&](const Grp& g) { return g.root == root && (root || (g.lo >> 12) == (lo >> 12)); });
+            if (it != open.end()) {
+                const s64 nlo = std::min(it->lo, lo), nhi = std::max(it->hi, hi);
+                if (nhi - nlo <= kMemGroupMaxSpan && (root || (nhi - 1) >> 12 == nlo >> 12)) {
+                    it->lo = nlo;
+                    it->hi = nhi;
+                    it->m.push_back({&inst, idx, off, bytes});
+                    continue;
+                }
+                done.push_back(std::move(*it));
+                *it = Grp{root, lo, hi, {{&inst, idx, off, bytes}}};
+                continue;
+            }
+            open.push_back(Grp{root, lo, hi, {{&inst, idx, off, bytes}}});
+            continue;
+        }
+        if (MemGroupBreak(inst)) close_all();
+    }
+    close_all();
+
+    // Members whose offset cannot be an LDR/STR immediate (unaligned and >= 256) leave the group.
+    std::vector<Grp*> cand;
+    for (Grp& g : done) {
+        std::erase_if(g.m, [&](const Acc& a) { const s64 k = a.off - g.lo; return k % a.bytes != 0 && k >= 256; });
+        if (g.m.size() < 2) continue;
+        g.lo = g.m[0].off;
+        g.hi = g.m[0].off + g.m[0].bytes;
+        for (const Acc& a : g.m) {
+            g.lo = std::min(g.lo, a.off);
+            g.hi = std::max(g.hi, a.off + static_cast<s64>(a.bytes));
+        }
+        bool ok = true;
+        for (const Acc& a : g.m) {
+            const s64 k = a.off - g.lo;
+            if (k % a.bytes != 0 && k >= 256) ok = false;
+        }
+        if (ok) cand.push_back(&g);
+    }
+    if (st_path) st.accesses += st_acc;
+    if (cand.empty()) return;
+
+    // Weighted interval scheduling: intervals [first member, last member], weight members - 1, no overlap, once per
+    // group register (the second, x23, A64 only: EmitConfig::mem_group_second_reg) over the groups still left.
+    std::sort(cand.begin(), cand.end(), [](const Grp* a, const Grp* b) { return a->m.back().idx < b->m.back().idx; });
+    const size_t n = cand.size();
+    std::vector<bool> taken(n, false);
+    u32 id = 0;
+    const int nregs = ctx.conf.mem_group_second_reg ? 2 : 1;
+    for (int reg = 0; reg < nregs; reg++) {
+        std::vector<size_t> left;
+        for (size_t i = 0; i < n; i++)
+            if (!taken[i]) left.push_back(i);
+        const size_t m = left.size();
+        if (m == 0) break;
+        std::vector<size_t> best(m + 1, 0), prev(m, 0);
+        for (size_t i = 0; i < m; i++) {
+            const size_t start = cand[left[i]]->m.front().idx;
+            size_t p = i;
+            while (p > 0 && cand[left[p - 1]]->m.back().idx >= start) p--;
+            prev[i] = p;
+            best[i + 1] = std::max(best[i], best[p] + cand[left[i]]->m.size() - 1);
+        }
+        for (size_t i = m; i > 0;) {
+            if (best[i] == best[i - 1]) {
+                i--;
+                continue;
+            }
+            const Grp* g = cand[left[i - 1]];
+            taken[left[i - 1]] = true;
+            id++;
+            const s64 head_off = g->m.front().off;
+            for (size_t j = 0; j < g->m.size(); j++) {
+                MemGroupMember mm;
+                mm.k = static_cast<s32>(g->m[j].off - g->lo);
+                mm.id = id;
+                mm.reg = static_cast<u8>(reg);
+                if (j == 0) {
+                    mm.head = true;
+                    mm.head_delta = static_cast<s32>(g->lo - head_off);
+                    mm.span = static_cast<u32>(g->hi - g->lo);
+                }
+                ctx.mem_group[g->m[j].inst] = mm;
+            }
+            i = prev[i - 1];
+            if (st_path) {
+                st.groups++;
+                st.members += g->m.size();
+            }
+        }
+    }
+    if (st_path) {
+        st.cand += n;
+        for (const Grp* g : cand) st.cand_members += g->m.size();
+        if ((++st.blocks & 255) == 0 && st_path[0] == '/') {
+            if (FILE* f = std::fopen(st_path, "w")) {
+                std::fprintf(f, "ptgroup: blocks %llu (with a candidate) accesses %llu candidates %llu (%llu members) kept groups %llu members %llu lookups saved %llu\n",
+                             (unsigned long long)st.blocks.load(), (unsigned long long)st.accesses.load(), (unsigned long long)st.cand.load(),
+                             (unsigned long long)st.cand_members.load(), (unsigned long long)st.groups.load(), (unsigned long long)st.members.load(),
+                             (unsigned long long)(st.members.load() - st.groups.load()));
+                std::fclose(f);
+            }
+        }
+    }
+}
 
 }  // namespace Dynarmic::Backend::Arm64

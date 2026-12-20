@@ -628,6 +628,8 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
         .only_detect_misalignment_via_page_table_on_page_boundary = conf.only_detect_misalignment_via_page_table_on_page_boundary,
         .tagged_offset_page_table = conf.page_table != nullptr && conf.tagged_offset_page_table,
+        .mem_group_reuse = conf.page_table != nullptr && conf.tagged_offset_page_table && conf.mem_group_reuse,
+        .mem_group_second_reg = conf.page_table != nullptr && conf.tagged_offset_page_table && conf.mem_group_reuse && conf.mem_group_second_reg,
 
         .fastmem_pointer = conf.fastmem_pointer,
         .recompile_on_fastmem_failure = conf.recompile_on_fastmem_failure,
@@ -670,6 +672,9 @@ u64 A64AddressSpace::GuestHash(u64 desc, u64 end_desc) {
     }
     if (conf.page_table && conf.tagged_offset_page_table) {
         mix(0x5441474f46465054ull);  // Purplish: tagged offset page table changes emitted code
+    }
+    if (conf.page_table && conf.tagged_offset_page_table && conf.mem_group_reuse) {
+        mix(conf.mem_group_second_reg ? 0x4d454d47525032ull : 0x4d454d47525031ull);  // Purplish: memory groups change emitted code
     }
     for (u64 a = pc; a <= end; a += 4) {
         const auto w = conf.callbacks->MemoryReadCode(a);

@@ -1238,7 +1238,7 @@ int AddressSpace::ParEmitMode() {
     static const int mode = [] {
         const char* e = std::getenv("PURPLISH_JIT_PAR_EMIT");
         if (!e) e = std::getenv("IOSUSER_JIT_PAR_EMIT");
-        return e ? std::atoi(e) : 1;
+        return e ? std::atoi(e) : 0;  // off by default: ios6 boot CPU 21.6 -> 19.8 s (-8%) off; on only cuts cold-start wall time
     }();
     return mode;
 }

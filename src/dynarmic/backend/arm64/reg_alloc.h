@@ -158,7 +158,11 @@ public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
     explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order} {}
+            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, spill_hw{SpillTrim() ? 0 : SpillCount} {
+        if (SpillTrim()) {
+            defined_insts.reserve(64);  // Purplish: one table for most blocks instead of growing it 16 -> 32 -> ...
+        }
+    }
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     bool WasValueDefined(IR::Inst* inst) const;
@@ -337,6 +341,11 @@ private:
     std::array<HostLocInfo, 32> fprs;
     HostLocInfo flags;
     std::array<HostLocInfo, SpillCount> spills;
+    // Purplish: spills[spill_hw..] have never held a value in this block (only SpillGpr / SpillFpr fill a spill
+    // slot), so they are still default-constructed: the per-instruction sweeps (UpdateAllUses, the checks) and the
+    // value searches skip them. Same results, same code. IOSUSER_JIT_RA_TRIM=0: sweep all SpillCount slots (old).
+    size_t spill_hw;
+    static bool SpillTrim();
 
     mutable size_t alloc_candidate_index{};
 

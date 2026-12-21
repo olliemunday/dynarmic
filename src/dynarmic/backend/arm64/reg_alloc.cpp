@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <iterator>
 
 #include <mcl/assert.hpp>
@@ -222,8 +223,8 @@ void RegAlloc::UpdateAllUses() {
         fpr.UpdateUses();
     }
     flags.UpdateUses();
-    for (auto& spill : spills) {
-        spill.UpdateUses();
+    for (size_t i = 0; i < spill_hw; i++) {
+        spills[i].UpdateUses();
     }
 }
 
@@ -232,7 +233,7 @@ void RegAlloc::AssertAllUnlocked() const {
     ASSERT(std::all_of(gprs.begin(), gprs.end(), is_unlocked));
     ASSERT(std::all_of(fprs.begin(), fprs.end(), is_unlocked));
     ASSERT(is_unlocked(flags));
-    ASSERT(std::all_of(spills.begin(), spills.end(), is_unlocked));
+    ASSERT(std::all_of(spills.begin(), spills.begin() + spill_hw, is_unlocked));
 }
 
 void RegAlloc::AssertNoMoreUses() const {
@@ -240,7 +241,7 @@ void RegAlloc::AssertNoMoreUses() const {
     ASSERT(std::all_of(gprs.begin(), gprs.end(), is_empty));
     ASSERT(std::all_of(fprs.begin(), fprs.end(), is_empty));
     ASSERT(is_empty(flags));
-    ASSERT(std::all_of(spills.begin(), spills.end(), is_empty));
+    ASSERT(std::all_of(spills.begin(), spills.begin() + spill_hw, is_empty));
 }
 
 void RegAlloc::EmitVerboseDebuggingOutput() {
@@ -451,6 +452,7 @@ void RegAlloc::SpillGpr(int index) {
     const int new_location_index = FindFreeSpill();
     code.STR(oaknut::XReg{index}, SP, spill_offset + new_location_index * spill_slot_size);
     spills[new_location_index] = std::exchange(gprs[index], {});
+    spill_hw = std::max(spill_hw, static_cast<size_t>(new_location_index) + 1);
 }
 
 void RegAlloc::SpillFpr(int index) {
@@ -461,6 +463,7 @@ void RegAlloc::SpillFpr(int index) {
     const int new_location_index = FindFreeSpill();
     code.STR(oaknut::QReg{index}, SP, spill_offset + new_location_index * spill_slot_size);
     spills[new_location_index] = std::exchange(fprs[index], {});
+    spill_hw = std::max(spill_hw, static_cast<size_t>(new_location_index) + 1);
 }
 
 void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
@@ -518,9 +521,19 @@ void RegAlloc::SpillFlags() {
 }
 
 int RegAlloc::FindFreeSpill() const {
-    const auto iter = std::find_if(spills.begin(), spills.end(), [](const HostLocInfo& info) { return info.values.empty(); });
-    ASSERT_MSG(iter != spills.end(), "All spill locations are full");
+    // Slots from spill_hw on are all empty, so the first empty slot is below spill_hw or is spill_hw itself.
+    const auto end = spills.begin() + spill_hw;
+    const auto iter = std::find_if(spills.begin(), end, [](const HostLocInfo& info) { return info.values.empty(); });
+    ASSERT_MSG(iter != end || spill_hw < SpillCount, "All spill locations are full");
     return static_cast<int>(iter - spills.begin());
+}
+
+bool RegAlloc::SpillTrim() {
+    static const bool on = [] {
+        const char* e = std::getenv("IOSUSER_JIT_RA_TRIM");
+        return !e || std::atoi(e) != 0;
+    }();
+    return on;
 }
 
 void RegAlloc::LoadCopyInto(const IR::Value& value, oaknut::XReg reg) {
@@ -586,7 +599,7 @@ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
     if (contains_value(flags)) {
         return HostLoc{HostLoc::Kind::Flags, 0};
     }
-    if (const auto iter = std::find_if(spills.begin(), spills.end(), contains_value); iter != spills.end()) {
+    if (const auto iter = std::find_if(spills.begin(), spills.begin() + spill_hw, contains_value); iter != spills.begin() + spill_hw) {
         return HostLoc{HostLoc::Kind::Spill, static_cast<int>(iter - spills.begin())};
     }
     return std::nullopt;
@@ -618,7 +631,7 @@ HostLocInfo& RegAlloc::ValueInfo(const IR::Inst* value) {
     if (contains_value(flags)) {
         return flags;
     }
-    if (const auto iter = std::find_if(spills.begin(), spills.end(), contains_value); iter != spills.end()) {
+    if (const auto iter = std::find_if(spills.begin(), spills.begin() + spill_hw, contains_value); iter != spills.begin() + spill_hw) {
         return *iter;
     }
     ASSERT_FALSE("RegAlloc::ValueInfo: Value not found");

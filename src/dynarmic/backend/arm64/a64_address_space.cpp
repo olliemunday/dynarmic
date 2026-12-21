@@ -10,6 +10,7 @@
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
+#include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -352,7 +353,7 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
         Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
     }
-    Optimization::VerificationPass(ir_block);
+    if (VerifyChecks()) Optimization::VerificationPass(ir_block);
 
     return ir_block;
 }

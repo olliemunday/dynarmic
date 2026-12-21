@@ -27,6 +27,19 @@ namespace Dynarmic::Backend::Arm64 {
 class FpsrManager;
 class RegAlloc;
 
+// Purplish: translator self-checks that never fire in a correct build and do not touch the emitted code:
+// VerificationPass per block, RegAlloc::AssertAllUnlocked per IR inst, AssertNoMoreUses per block, and the RegAlloc
+// asserts that search every host location (ValueLocation). On in Debug builds; Release skips them unless
+// IOSUSER_JIT_VERIFY=1. Asserts that guard memory (array bounds, spill slots) stay unconditional.
+extern const bool g_verify_checks;
+inline bool VerifyChecks() {
+#ifndef NDEBUG
+    return true;
+#else
+    return g_verify_checks;
+#endif
+}
+
 struct HostLoc final {
     enum class Kind {
         Gpr,

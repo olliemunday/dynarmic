@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -321,7 +322,241 @@ void CodeSizeDump() {
 }
 }  // namespace
 
+// Purplish memory-group stats (IOSUSER_MEMGROUP_STATS=</abs/file>: rewritten every 256 blocks and at exit(); any other
+// value: stderr at exit() only, which ios-user's _exit skips): pure IR analysis, emitted
+// code is unchanged. Per translated block (emit time, not execution weighted), each plain guest load/store's address
+// is resolved through Add/Sub(x, imm) chains to (root SSA value, constant offset). Accesses of one root between two
+// group breakers form a group while their byte span stays <= 4096 (same page possible; a runtime check is still
+// needed). Breakers close all groups: SVC, exception, A64 cache ops, coprocessor ops, barriers, exclusives and
+// ClearExclusive. Plain memory ops are not breakers.
+namespace {
+struct MemGroupStats {
+    // [arch 0=A32 1=A64]
+    std::atomic<u64> blocks[2]{}, acc[2][2][5]{}, excl[2]{}, breakers[2]{};
+    std::atomic<u64> imm_acc[2]{};             // address is a constant
+    std::atomic<u64> grp_n[2]{}, grp_mem[2]{}, grp_saved[2]{}, grp_st[2]{}, grp_imm_mem[2]{};
+    std::atomic<u64> span_g[2][5]{}, span_m[2][5]{};  // span <=16, <=64, <=256, <=1024, <=4096: groups, members
+    std::atomic<u64> size_g[2][4]{}, size_m[2][4]{};  // members 2, 3-4, 5-8, 9+
+    std::atomic<u64> split[2]{};               // same root, new group because span would pass 4096
+    std::atomic<u64> single_root[2][IR::OpcodeCount + 1]{};  // ungrouped accesses by root opcode (last: constant)
+};
+const char* MemGroupPath() {
+    static const char* p = std::getenv("IOSUSER_MEMGROUP_STATS");
+    return p;
+}
+MemGroupStats& MG() {
+    static MemGroupStats s;
+    return s;
+}
+void MemGroupPrint(FILE* f) {
+    auto& s = MG();
+    static const char* const sz[5] = {"8", "16", "32", "64", "128"};
+    static const char* const sp[5] = {"<=16", "<=64", "<=256", "<=1024", "<=4096"};
+    static const char* const gs[4] = {"2", "3-4", "5-8", "9+"};
+    for (int a = 0; a < 2; a++) {
+        if (s.blocks[a].load() == 0) continue;
+        u64 tot = 0;
+        for (int rw = 0; rw < 2; rw++)
+            for (int i = 0; i < 5; i++) tot += s.acc[a][rw][i].load();
+        const double d = tot ? 100.0 / tot : 0;
+        std::fprintf(f, "memgroup %s: blocks %llu accesses %llu (excl %llu, const-addr %llu) breakers %llu\n", a ? "A64" : "A32",
+                     (unsigned long long)s.blocks[a].load(), (unsigned long long)tot, (unsigned long long)s.excl[a].load(),
+                     (unsigned long long)s.imm_acc[a].load(), (unsigned long long)s.breakers[a].load());
+        for (int rw = 0; rw < 2; rw++) {
+            std::fprintf(f, "memgroup %s:  %s", a ? "A64" : "A32", rw ? "write" : "read ");
+            for (int i = 0; i < 5; i++) std::fprintf(f, " %s:%llu", sz[i], (unsigned long long)s.acc[a][rw][i].load());
+            std::fprintf(f, "\n");
+        }
+        std::fprintf(f, "memgroup %s:  groups %llu, members %llu (%.1f%% of accesses), lookups saved %llu (%.1f%%), groups with a store %llu, const-addr members %llu, span splits %llu\n",
+                     a ? "A64" : "A32", (unsigned long long)s.grp_n[a].load(), (unsigned long long)s.grp_mem[a].load(), s.grp_mem[a].load() * d,
+                     (unsigned long long)s.grp_saved[a].load(), s.grp_saved[a].load() * d, (unsigned long long)s.grp_st[a].load(),
+                     (unsigned long long)s.grp_imm_mem[a].load(), (unsigned long long)s.split[a].load());
+        std::fprintf(f, "memgroup %s:  span (groups/members)", a ? "A64" : "A32");
+        for (int i = 0; i < 5; i++) std::fprintf(f, " %s:%llu/%llu", sp[i], (unsigned long long)s.span_g[a][i].load(), (unsigned long long)s.span_m[a][i].load());
+        std::fprintf(f, "\nmemgroup %s:  size (groups/members)", a ? "A64" : "A32");
+        for (int i = 0; i < 4; i++) std::fprintf(f, " %s:%llu/%llu", gs[i], (unsigned long long)s.size_g[a][i].load(), (unsigned long long)s.size_m[a][i].load());
+        std::fprintf(f, "\nmemgroup %s:  ungrouped by root", a ? "A64" : "A32");
+        std::vector<std::pair<u64, size_t>> r;
+        for (size_t i = 0; i <= IR::OpcodeCount; i++)
+            if (u64 c = s.single_root[a][i].load()) r.push_back({c, i});
+        std::sort(r.rbegin(), r.rend());
+        for (size_t i = 0; i < r.size() && i < 8; i++)
+            std::fprintf(f, " %s:%llu", r[i].second == IR::OpcodeCount ? "const" : IR::GetNameOf(static_cast<IR::Opcode>(r[i].second)).c_str(), (unsigned long long)r[i].first);
+        std::fprintf(f, "\n");
+    }
+}
+void MemGroupDump() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    const char* p = MemGroupPath();
+    if (p[0] != '/') {
+        MemGroupPrint(stderr);
+        return;
+    }
+    if (FILE* f = std::fopen(p, "w")) {
+        MemGroupPrint(f);
+        std::fclose(f);
+    }
+}
+// opcode -> arch (0/1), write, size index (0..4), exclusive; false if not a guest data access.
+bool MemOpInfo(IR::Opcode op, int& arch, int& wr, int& si, bool& ex) {
+    using O = IR::Opcode;
+    ex = false;
+    switch (op) {
+#define MG_CASE(o, a, w, s, e) \
+    case O::o: arch = a; wr = w; si = s; ex = e; return true;
+        MG_CASE(A32ReadMemory8, 0, 0, 0, false) MG_CASE(A32ReadMemory16, 0, 0, 1, false) MG_CASE(A32ReadMemory32, 0, 0, 2, false) MG_CASE(A32ReadMemory64, 0, 0, 3, false)
+        MG_CASE(A32WriteMemory8, 0, 1, 0, false) MG_CASE(A32WriteMemory16, 0, 1, 1, false) MG_CASE(A32WriteMemory32, 0, 1, 2, false) MG_CASE(A32WriteMemory64, 0, 1, 3, false)
+        MG_CASE(A32ExclusiveReadMemory8, 0, 0, 0, true) MG_CASE(A32ExclusiveReadMemory16, 0, 0, 1, true) MG_CASE(A32ExclusiveReadMemory32, 0, 0, 2, true) MG_CASE(A32ExclusiveReadMemory64, 0, 0, 3, true)
+        MG_CASE(A32ExclusiveWriteMemory8, 0, 1, 0, true) MG_CASE(A32ExclusiveWriteMemory16, 0, 1, 1, true) MG_CASE(A32ExclusiveWriteMemory32, 0, 1, 2, true) MG_CASE(A32ExclusiveWriteMemory64, 0, 1, 3, true)
+        MG_CASE(A64ReadMemory8, 1, 0, 0, false) MG_CASE(A64ReadMemory16, 1, 0, 1, false) MG_CASE(A64ReadMemory32, 1, 0, 2, false) MG_CASE(A64ReadMemory64, 1, 0, 3, false) MG_CASE(A64ReadMemory128, 1, 0, 4, false)
+        MG_CASE(A64WriteMemory8, 1, 1, 0, false) MG_CASE(A64WriteMemory16, 1, 1, 1, false) MG_CASE(A64WriteMemory32, 1, 1, 2, false) MG_CASE(A64WriteMemory64, 1, 1, 3, false) MG_CASE(A64WriteMemory128, 1, 1, 4, false)
+        MG_CASE(A64ExclusiveReadMemory8, 1, 0, 0, true) MG_CASE(A64ExclusiveReadMemory16, 1, 0, 1, true) MG_CASE(A64ExclusiveReadMemory32, 1, 0, 2, true) MG_CASE(A64ExclusiveReadMemory64, 1, 0, 3, true) MG_CASE(A64ExclusiveReadMemory128, 1, 0, 4, true)
+        MG_CASE(A64ExclusiveWriteMemory8, 1, 1, 0, true) MG_CASE(A64ExclusiveWriteMemory16, 1, 1, 1, true) MG_CASE(A64ExclusiveWriteMemory32, 1, 1, 2, true) MG_CASE(A64ExclusiveWriteMemory64, 1, 1, 3, true) MG_CASE(A64ExclusiveWriteMemory128, 1, 1, 4, true)
+#undef MG_CASE
+    default:
+        return false;
+    }
+}
+bool MemGroupBreaker(const IR::Inst& inst) {
+    using O = IR::Opcode;
+    switch (inst.GetOpcode()) {
+    case O::A32CallSupervisor:
+    case O::A32ExceptionRaised:
+    case O::A64CallSupervisor:
+    case O::A64ExceptionRaised:
+    case O::A64DataCacheOperationRaised:
+    case O::A64InstructionCacheOperationRaised:
+    case O::A32ClearExclusive:
+    case O::A64ClearExclusive:
+        return true;
+    default:
+        return inst.IsBarrier() || inst.IsCoprocessorInstruction() || inst.CausesCPUException() || inst.AltersExclusiveState();
+    }
+}
+// Address -> (root inst or nullptr for a constant, offset) through Identity and Add/Sub(x, imm) with the plain carry.
+void MemGroupResolve(IR::Value v, const IR::Inst*& root, s64& off) {
+    using O = IR::Opcode;
+    off = 0;
+    for (int depth = 0; depth < 64; depth++) {
+        if (v.IsImmediate()) {
+            root = nullptr;
+            off += static_cast<s64>(v.GetImmediateAsU64());
+            return;
+        }
+        const IR::Inst* in = v.GetInst();
+        const O op = in->GetOpcode();
+        if (op == O::Identity) {  // A64 blocks keep Identity (no IdentityRemovalPass in A64 GenerateIR)
+            v = in->GetArg(0);
+            continue;
+        }
+        const bool add = op == O::Add32 || op == O::Add64, sub = op == O::Sub32 || op == O::Sub64;
+        if ((add || sub) && in->GetArg(2).IsImmediate() && in->GetArg(2).GetU1() == sub) {
+            const bool w32 = op == O::Add32 || op == O::Sub32;
+            auto imm = [&](IR::Value x) { return w32 ? static_cast<s64>(static_cast<s32>(x.GetImmediateAsU64())) : static_cast<s64>(x.GetImmediateAsU64()); };
+            if (in->GetArg(1).IsImmediate()) {
+                off += sub ? -imm(in->GetArg(1)) : imm(in->GetArg(1));
+                v = in->GetArg(0);
+                continue;
+            }
+            if (add && in->GetArg(0).IsImmediate()) {
+                off += imm(in->GetArg(0));
+                v = in->GetArg(1);
+                continue;
+            }
+        }
+        root = in;
+        return;
+    }
+    root = v.IsImmediate() ? nullptr : v.GetInst();
+}
+void MemGroupAnalyze(const IR::Block& block) {
+    struct Grp {
+        const IR::Inst* root;
+        s64 lo, hi;
+        u32 n;
+        bool st;
+    };
+    std::vector<Grp> open;
+    auto& s = MG();
+    int arch = -1;
+    auto close = [&](const Grp& g) {
+        const int a = arch < 0 ? 0 : arch;
+        if (g.n < 2) {
+            s.single_root[a][g.root ? static_cast<size_t>(g.root->GetOpcode()) : IR::OpcodeCount]++;
+            return;
+        }
+        s.grp_n[a]++;
+        s.grp_mem[a] += g.n;
+        s.grp_saved[a] += g.n - 1;
+        if (g.st) s.grp_st[a]++;
+        if (!g.root) s.grp_imm_mem[a] += g.n;
+        const s64 span = g.hi - g.lo;
+        const int sb = span <= 16 ? 0 : span <= 64 ? 1 : span <= 256 ? 2 : span <= 1024 ? 3 : 4;
+        s.span_g[a][sb]++;
+        s.span_m[a][sb] += g.n;
+        const int zb = g.n == 2 ? 0 : g.n <= 4 ? 1 : g.n <= 8 ? 2 : 3;
+        s.size_g[a][zb]++;
+        s.size_m[a][zb] += g.n;
+    };
+    auto close_all = [&] {
+        for (const Grp& g : open) close(g);
+        open.clear();
+    };
+    for (const IR::Inst& inst : block) {
+        int a, wr, si;
+        bool ex;
+        if (MemOpInfo(inst.GetOpcode(), a, wr, si, ex)) {
+            arch = a;
+            if (ex) {
+                s.excl[a]++;
+                s.breakers[a]++;
+                close_all();
+                continue;
+            }
+            s.acc[a][wr][si]++;
+            const IR::Inst* root;
+            s64 off;
+            MemGroupResolve(inst.GetArg(1), root, off);
+            if (!root) s.imm_acc[a]++;
+            const s64 lo = off, hi = off + (s64{1} << si);
+            // A constant address joins only accesses whose constant lies in the same 4 KB page (known statically).
+            auto it = std::find_if(open.begin(), open.end(), [&](const Grp& g) { return g.root == root && (root || (g.lo >> 12) == (lo >> 12)); });
+            if (it != open.end()) {
+                const s64 nlo = std::min(it->lo, lo), nhi = std::max(it->hi, hi);
+                if (nhi - nlo <= 4096 && (root || (nhi - 1) >> 12 == nlo >> 12)) {
+                    it->lo = nlo;
+                    it->hi = nhi;
+                    it->n++;
+                    it->st |= wr != 0;
+                    continue;
+                }
+                s.split[a]++;
+                close(*it);
+                *it = Grp{root, lo, hi, 1, wr != 0};
+                continue;
+            }
+            open.push_back(Grp{root, lo, hi, 1, wr != 0});
+            continue;
+        }
+        if (MemGroupBreaker(inst)) {
+            if (arch >= 0) s.breakers[arch]++;
+            close_all();
+        }
+    }
+    close_all();
+    if (arch >= 0) s.blocks[arch]++;
+}
+}  // namespace
+
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+    if (MemGroupPath()) {
+        static std::atomic<u64> n{0};
+        static const bool reg = [] { std::atexit(MemGroupDump); return true; }();
+        (void)reg;
+        MemGroupAnalyze(block);
+        if ((++n & 255) == 0 && MemGroupPath()[0] == '/') MemGroupDump();  // ios-user ends with _exit: no atexit
+    }
     const bool cs_on = CodeSizePath() != nullptr;
     std::vector<IR::Opcode> cs_def_ops;  // opcode of each pending deferred emit
     if (conf.very_verbose_debugging_output) {

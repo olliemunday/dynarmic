@@ -397,3 +397,10 @@ std::vector<std::string> Jit::Disassemble() const {
 }
 
 }  // namespace Dynarmic::A64
+
+// Purplish pcprof: guest PC / LR (X30) from an A64JitState pointer (X28 while in JIT code).
+extern "C" void dynarmic_a64_state_peek(const void* state, unsigned long long* pc, unsigned long long* lr) {
+    const auto* s = static_cast<const Dynarmic::Backend::Arm64::A64JitState*>(state);
+    *pc = s->pc;
+    *lr = s->reg[30];
+}

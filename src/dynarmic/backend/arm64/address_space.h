@@ -122,7 +122,11 @@ public:
     // it, shared-cache code it does not hold yet is translated in the running task's own (reclaimable) space.
     static std::atomic<size_t> sc_cap_bytes;
     std::atomic<bool> sc_capped{false};  // AddChunk refused a chunk that would pass the cap
+    std::atomic<bool> table_full{false};  // the block table could not grow (host memory out): emit no more here
     bool AtSharedCap() const;
+    // Under space_mutex, before a new block records anything: room in `blocks` for its keys (growing it now, while
+    // a failed allocation can still refuse the block). False: no room (table_full set for the shared space).
+    bool ReserveBlockHeadroom();
 
     // Cross-task code sharing: PCs in [sc_lo, sc_hi) are translated into sc_space (shared by every task),
     // everything else into the space of the task running on this host thread (tls_private).

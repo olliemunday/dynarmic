@@ -194,8 +194,46 @@ namespace Dynarmic::Backend::Arm64 {
 std::atomic<size_t> AddressSpace::sc_cap_bytes{0};
 
 bool AddressSpace::AtSharedCap() const {
+    if (table_full.load(std::memory_order_relaxed)) {  // set only for the A32 shared-cache space (ReserveBlockHeadroom)
+        return true;
+    }
     const size_t cap = sc_cap_bytes.load(std::memory_order_relaxed);
     return cap && !reclaimable && role64 == 0 && (sc_capped.load(std::memory_order_relaxed) || reserved_bytes.load(std::memory_order_relaxed) >= cap);
+}
+
+// Purplish: the block table grows here, not inside an insert. FinishBlock, Link and FillDispatchSite insert keys
+// (a block's own, one per link target); a rehash that could not allocate threw std::bad_alloc out of Link with the
+// block half installed and ended the app (iOS 10 first boot on an iPhone 16 Pro, host VA out, 766k shared-cache
+// blocks, 2026-12-20). The old and new bucket arrays coexist during a rehash, so this is the biggest single
+// allocation the space makes. On failure the table is unchanged (tsl rehash builds the new table first): the block
+// is refused, and the shared space stops taking new code (Resolve sends it to task spaces, as at the SC cap).
+bool AddressSpace::ReserveBlockHeadroom() {
+    if (reclaimable || role64 != 0) {
+        return true;  // only the A32 shared-cache space (hundreds of thousands of keys; per-task tables stay small)
+    }
+    constexpr size_t kMargin = 256;  // keys one block (plus dispatch-site fills before the next) can add
+    const size_t n = blocks.size();
+    if (n + kMargin <= static_cast<size_t>(static_cast<double>(blocks.bucket_count()) * blocks.max_load_factor())) {
+        return true;
+    }
+    static const size_t fail_at = [] {  // IOSUSER_JIT_TABLE_FAIL_AT=<keys> (test only): fail the growth past that size
+        const char* e = std::getenv("IOSUSER_JIT_TABLE_FAIL_AT");
+        return e ? static_cast<size_t>(std::atoll(e)) : size_t(0);
+    }();
+    try {
+        if (fail_at && n >= fail_at) {
+            throw std::bad_alloc();
+        }
+        std::unique_lock<JitTableMutex> table_lock(table_mu);
+        blocks.reserve(std::max(n * 2, n + kMargin));
+        return true;
+    } catch (const std::bad_alloc&) {
+        if (!table_full.exchange(true)) {
+            std::fprintf(stderr, "[jit] shared-cache block table cannot grow past %zu keys (%zu buckets): new shared-cache code goes to task spaces\n",
+                         n, blocks.bucket_count());
+        }
+        return false;
+    }
 }
 }  // namespace Dynarmic::Backend::Arm64
 
@@ -717,6 +755,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor, u64* gen_out,
         // is set and before the store, so a translation that got the lock first read the unpatched code; one made
         // outside the lock, ParTranslate, is installed only if MarkHookedPage has not bumped emit_epoch since.)
         return nullptr;
+    }
+    if (!ReserveBlockHeadroom()) {
+        return nullptr;  // shared-cache table out of host memory: Resolve translates it in the task space
     }
     // Purplish MAP_JIT mode: this thread writes code from here (translation, linking, new chunks) and is back to
     // RX before it returns to JIT code.
